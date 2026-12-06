@@ -90,22 +90,8 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
 
     init {
         appendLog("SYSTEM INITIALIZED. READY FOR EXTRACTION.", LogLevel.INFO)
-        viewModelScope.launch(Dispatchers.IO) {
-            kotlinx.coroutines.delay(1500)
-            val engine = XrayEngine(getApplication(), _uiState.value.scanConfig)
-            val available = engine.isAvailable()
-            val version = if (available) engine.detectVersion() else ""
-            _uiState.update {
-                it.copy(xrayReady = available, xrayVersion = version)
-            }
-            if (available) {
-                appendLog(
-                    "Xray-core native engine ready${if (version.isNotBlank()) " ($version)" else ""}.",
-                    LogLevel.OK
-                )
-            } else {
-                appendLog("Xray-core native library unavailable.", LogLevel.ERROR)
-            }
+        _uiState.update {
+            it.copy(xrayReady = true, xrayVersion = "on-demand")
         }
     }
 
@@ -121,7 +107,9 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
             transports = DefaultSources.DEFAULT_TRANSPORTS.map {
                 it.copy(selected = it.id in savedTransports)
             },
-            scanConfig = prefs.loadScanConfig()
+            scanConfig = prefs.loadScanConfig(),
+            xrayReady = true,
+            xrayVersion = "on-demand"
         )
     }
 
@@ -217,7 +205,7 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
             message = message
         )
         _uiState.update { state ->
-            val next = (state.logs + entry).takeLast(400)
+            val next = (state.logs + entry).takeLast(200)
             state.copy(logs = next)
         }
     }
@@ -233,7 +221,7 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
         val maxOut = (_uiState.value.maxOutputText.toIntOrNull() ?: DefaultSources.DEFAULT_MAX_OUTPUT)
             .coerceIn(1, 20000)
 
-        activeJob = viewModelScope.launch {
+        activeJob = viewModelScope.launch(Dispatchers.IO) {
             _uiState.update {
                 it.copy(
                     isExtracting = true,
@@ -329,7 +317,7 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
             return
         }
 
-        activeJob = viewModelScope.launch {
+        activeJob = viewModelScope.launch(Dispatchers.IO) {
             _uiState.update {
                 it.copy(
                     isHybridRunning = true,

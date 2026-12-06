@@ -675,7 +675,7 @@ private fun MonitorAndResultsPanel(
     val listState = rememberLazyListState()
     LaunchedEffect(uiState.logs.size) {
         if (uiState.logs.isNotEmpty()) {
-            listState.animateScrollToItem(uiState.logs.lastIndex)
+            listState.scrollToItem(uiState.logs.lastIndex)
         }
     }
 

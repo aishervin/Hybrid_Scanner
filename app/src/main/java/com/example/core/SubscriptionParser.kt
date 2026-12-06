@@ -6,6 +6,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
@@ -17,6 +18,8 @@ import java.net.URI
 import java.net.URLDecoder
 import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.coroutines.coroutineContext
 
 object SubscriptionParser {
     private val SCHEMES = listOf("vmess://", "vless://", "trojan://", "trojan-go://", "ss://", "ssr://", "hysteria2://", "hy2://", "hysteria://")
@@ -537,14 +540,39 @@ object SubscriptionParser {
             if (yamlNodes.isNotEmpty()) return yamlNodes
         }
 
-        val lines = trimmed.lines().map { it.trim() }.filter { it.isNotEmpty() }
-        val uriMatches = URI_EXTRACT_REGEX.findAll(trimmed).map { it.value.trim() }.distinct().toList()
-        if (uriMatches.isNotEmpty()) {
-            val nodes = uriMatches.mapNotNull { parseUri(it, source) }
-            if (nodes.isNotEmpty()) return nodes
-        }
+        // Fast line-by-line URI parsing avoids costly multi-megabyte regex scans on Main/Default threads
+        val lines = trimmed.lines()
+        val fastUriNodes = ArrayList<ProxyNode>()
+        val nonUriLines = ArrayList<String>()
+        val seenRawUris = HashSet<String>()
 
-        val candidates = if (lines.size > 1) lines else listOf(trimmed)
+        for (rawLine in lines) {
+            val line = rawLine.trim()
+            if (line.isEmpty()) continue
+            val low = line.lowercase()
+            if (SCHEMES.any { low.startsWith(it) } && !line.contains(' ') && !line.contains('\t')) {
+                if (seenRawUris.add(line)) {
+                    parseUri(line, source)?.let { fastUriNodes.add(it) }
+                }
+            } else if ("://" in line) {
+                var matchedInLine = false
+                for (m in URI_EXTRACT_REGEX.findAll(line)) {
+                    val uriVal = m.value.trim()
+                    if (seenRawUris.add(uriVal)) {
+                        parseUri(uriVal, source)?.let {
+                            fastUriNodes.add(it)
+                            matchedInLine = true
+                        }
+                    }
+                }
+                if (!matchedInLine) nonUriLines.add(line)
+            } else {
+                nonUriLines.add(line)
+            }
+        }
+        if (fastUriNodes.isNotEmpty()) return fastUriNodes
+
+        val candidates = if (nonUriLines.size > 1) nonUriLines else listOf(trimmed)
         val decodedNodes = mutableListOf<ProxyNode>()
         var decodedAny = false
         for (line in candidates) {
@@ -571,7 +599,20 @@ object SubscriptionParser {
             .build()
         client.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) throw IllegalStateException("HTTP ${resp.code}")
-            resp.body?.string() ?: ""
+            val body = resp.body ?: return@use ""
+            // Guard against multi-dozen-megabyte anomalous payloads stalling mobile memory
+            val bytes = body.source().use { src ->
+                val buffer = okio.Buffer()
+                var total = 0L
+                val maxBytes = 6L * 1024L * 1024L
+                while (total < maxBytes) {
+                    val read = src.read(buffer, 16384L)
+                    if (read == -1L) break
+                    total += read
+                }
+                buffer.readUtf8()
+            }
+            bytes
         }
     }
 
@@ -590,90 +631,108 @@ object SubscriptionParser {
         maxOutput: Int,
         onLog: (String, com.example.model.LogLevel) -> Unit,
         onProgress: (Float, String) -> Unit
-    ): ExtractionSummary = coroutineScope {
+    ): ExtractionSummary = withContext(Dispatchers.Default) {
         val trimmed = rawInput.trim()
         val targetUrls: List<String>
-        var combinedData = ""
-
-        if (trimmed.isNotEmpty()) {
+        val inlineNodes = if (trimmed.isNotEmpty()) {
             val tokens = trimmed.split(Regex("[\\s\\n]+")).filter { it.isNotBlank() }
             targetUrls = tokens.filter { isUrl(it) }
-            combinedData = trimmed
+            val rawNonUrlText = trimmed.lines()
+                .filterNot { isUrl(it.trim()) }
+                .joinToString("\n")
+            if (rawNonUrlText.isNotBlank()) parseSubscription(rawNonUrlText, "raw-input") else emptyList()
         } else {
             onLog("No input detected. Injecting default high-tier pool (${DefaultSources.URLS.size} sources).", com.example.model.LogLevel.SCAN)
             targetUrls = DefaultSources.URLS
+            emptyList()
         }
 
-        if (targetUrls.isNotEmpty()) {
+        val fetchedNodeLists: List<List<ProxyNode>> = if (targetUrls.isNotEmpty()) {
             onLog("Initiating parallel fetch for ${targetUrls.size} sources...", com.example.model.LogLevel.SCAN)
-            val sem = Semaphore(16)
-            var doneCount = 0
-            val fetchedBodies = targetUrls.map { url ->
-                async(Dispatchers.IO) {
-                    sem.withPermit {
-                        try {
-                            val body = fetchUrl(url, 10.0)
-                            val shortName = runCatching { URI(url).path.substringAfterLast('/').ifBlank { url } }
-                                .getOrDefault(url).take(24)
-                            onLog("Downloaded: $shortName (${"%.1f".format(body.length / 1024.0)}kb)", com.example.model.LogLevel.OK)
-                            body
-                        } catch (_: Exception) {
-                            onLog("Failed to route to: ${url.take(64)}", com.example.model.LogLevel.ERROR)
-                            ""
-                        } finally {
-                            doneCount++
-                            val pct = 0.10f + (doneCount.toFloat() / targetUrls.size) * 0.45f
-                            onProgress(pct, "GATHERING PAYLOADS")
+            val sem = Semaphore(12)
+            val doneCount = AtomicInteger(0)
+            coroutineScope {
+                targetUrls.map { url ->
+                    async(Dispatchers.IO) {
+                        sem.withPermit {
+                            coroutineContext.ensureActive()
+                            try {
+                                val body = fetchUrl(url, 8.0)
+                                val nodesFromSource = parseSubscription(body, url)
+                                val shortName = runCatching { URI(url).path.substringAfterLast('/').ifBlank { url } }
+                                    .getOrDefault(url).take(24)
+                                onLog(
+                                    "Downloaded: $shortName (${"%.1f".format(body.length / 1024.0)}kb · ${nodesFromSource.size})",
+                                    com.example.model.LogLevel.OK
+                                )
+                                nodesFromSource
+                            } catch (_: Exception) {
+                                onLog("Failed to route to: ${url.take(64)}", com.example.model.LogLevel.ERROR)
+                                emptyList()
+                            } finally {
+                                val finished = doneCount.incrementAndGet()
+                                val pct = 0.08f + (finished.toFloat() / targetUrls.size) * 0.54f
+                                onProgress(pct, "GATHERING PAYLOADS ($finished/${targetUrls.size})")
+                            }
                         }
                     }
+                }.awaitAll()
+            }
+        } else {
+            emptyList()
+        }
+
+        coroutineContext.ensureActive()
+        onProgress(0.68f, "EXTRACTING MATRICES")
+        onLog("Decrypting & indexing V2Ray URIs...", com.example.model.LogLevel.SCAN)
+
+        val totalParsedCount = inlineNodes.size + fetchedNodeLists.sumOf { it.size }
+        onLog("Discovered $totalParsedCount raw config sequences.", com.example.model.LogLevel.INFO)
+
+        onProgress(0.82f, "ANALYZING & SCORING")
+        val uniqueMap = LinkedHashMap<String, ProxyNode>()
+        var filterDrops = 0
+        var processed = 0
+
+        suspend fun processChunk(list: List<ProxyNode>) {
+            for (node in list) {
+                processed++
+                if ((processed and 2047) == 0) {
+                    coroutineContext.ensureActive()
                 }
-            }.awaitAll()
-            combinedData = buildString {
-                if (combinedData.isNotBlank()) appendLine(combinedData)
-                fetchedBodies.filter { it.isNotBlank() }.forEach { appendLine(it) }
+                val protoKey = if (node.protocol == "shadowsocks") "ss" else node.protocol
+                if (protoKey !in allowedProtocols && node.protocol !in allowedProtocols) {
+                    filterDrops++
+                    continue
+                }
+                val netKey = node.displayTransport
+                val secKey = node.security
+                val transportMatches = (netKey in allowedTransports) ||
+                    (secKey == "tls" && "tls" in allowedTransports) ||
+                    (secKey == "reality" && ("tls" in allowedTransports || "tcp" in allowedTransports))
+                if (!transportMatches) {
+                    filterDrops++
+                    continue
+                }
+                val key = "${node.protocol}|${node.address}|${node.port}|${node.identity}"
+                val existing = uniqueMap[key]
+                if (existing == null || node.score > existing.score) {
+                    uniqueMap[key] = node
+                }
             }
         }
 
-        onProgress(0.65f, "EXTRACTING MATRICES")
-        onLog("Decrypting & extracting V2Ray URIs...", com.example.model.LogLevel.SCAN)
-
-        val parsedNodes = parseSubscription(combinedData, "splitter")
-        onLog("Discovered ${parsedNodes.size} raw config sequences.", com.example.model.LogLevel.INFO)
-
-        onProgress(0.80f, "ANALYZING & SCORING")
-        val uniqueMap = LinkedHashMap<String, ProxyNode>()
-        var filterDrops = 0
-
-        for (node in parsedNodes) {
-            val protoKey = when (node.protocol) {
-                "shadowsocks" -> "ss"
-                else -> node.protocol
-            }
-            if (protoKey !in allowedProtocols && node.protocol !in allowedProtocols) {
-                filterDrops++
-                continue
-            }
-            val netKey = node.displayTransport
-            val secKey = node.security
-            val transportMatches = (netKey in allowedTransports) ||
-                (secKey == "tls" && "tls" in allowedTransports) ||
-                (secKey == "reality" && ("tls" in allowedTransports || "tcp" in allowedTransports))
-            if (!transportMatches) {
-                filterDrops++
-                continue
-            }
-            val key = "${node.protocol}|${node.address}|${node.port}|${node.identity}"
-            val existing = uniqueMap[key]
-            if (existing == null || node.score > existing.score) {
-                uniqueMap[key] = node
-            }
+        processChunk(inlineNodes)
+        for (list in fetchedNodeLists) {
+            processChunk(list)
         }
 
         if (filterDrops > 0) {
             onLog("Dropped $filterDrops configs based on filter constraints.", com.example.model.LogLevel.INFO)
         }
 
-        onProgress(0.92f, "FINALIZING OUTPUT")
+        coroutineContext.ensureActive()
+        onProgress(0.94f, "FINALIZING OUTPUT")
         val effectiveRemark = remarkTag.ifBlank { "☬SHΞN™" }
         val sorted = uniqueMap.values
             .sortedByDescending { it.score }
@@ -686,27 +745,29 @@ object SubscriptionParser {
         ExtractionSummary(
             extractedUris = sorted.map { it.raw },
             nodes = sorted,
-            rawDiscoveredCount = parsedNodes.size,
+            rawDiscoveredCount = totalParsedCount,
             filterDrops = filterDrops
         )
     }
 
-    suspend fun ingestInputs(inputs: List<String>, httpTimeoutSec: Double): List<ProxyNode> = coroutineScope {
-        val results = inputs.map { item ->
-            async(Dispatchers.IO) {
-                val trimmed = item.trim()
-                if (trimmed.isEmpty()) return@async emptyList()
-                val source = trimmed.take(120)
-                if (isUrl(trimmed)) {
-                    runCatching {
-                        val body = fetchUrl(trimmed, httpTimeoutSec)
-                        parseSubscription(body, source)
-                    }.getOrDefault(emptyList())
-                } else {
-                    parseSubscription(trimmed, source)
+    suspend fun ingestInputs(inputs: List<String>, httpTimeoutSec: Double): List<ProxyNode> = withContext(Dispatchers.Default) {
+        coroutineScope {
+            val results = inputs.map { item ->
+                async(Dispatchers.IO) {
+                    val trimmed = item.trim()
+                    if (trimmed.isEmpty()) return@async emptyList()
+                    val source = trimmed.take(120)
+                    if (isUrl(trimmed)) {
+                        runCatching {
+                            val body = fetchUrl(trimmed, httpTimeoutSec)
+                            parseSubscription(body, source)
+                        }.getOrDefault(emptyList())
+                    } else {
+                        parseSubscription(trimmed, source)
+                    }
                 }
-            }
-        }.awaitAll()
-        results.flatten()
+            }.awaitAll()
+            results.flatten()
+        }
     }
 }
