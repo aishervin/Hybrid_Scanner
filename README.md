@@ -32,22 +32,6 @@
 
 </div>
 
----
-
-## GitHub Actions Signed APK & Release
-
-The repository includes `.github/workflows/android-release.yml` to build, sign, checksum, and publish a release APK automatically:
-
-1. Push a tag (e.g. `git tag v1.0.0 && git push origin v1.0.0`) or trigger **Actions → Build & Release Signed Android APK → Run workflow**.
-2. To sign with your own release keystore, configure these repository secrets under **Settings → Secrets and variables → Actions**:
-   - `KEYSTORE_BASE64`: Base64-encoded `.jks` / `.keystore` file (`base64 -w0 release.keystore`)
-   - `KEYSTORE_PASSWORD`: Keystore password
-   - `KEY_ALIAS`: Signing key alias
-   - `KEY_PASSWORD`: Key password
-3. If `KEYSTORE_BASE64` is omitted, the workflow generates a CI keystore automatically so artifacts and releases still succeed.
-
----
-
 <div align="center">
   <strong>☬ Exclusive SHΞN™ Made</strong>
 </div>
