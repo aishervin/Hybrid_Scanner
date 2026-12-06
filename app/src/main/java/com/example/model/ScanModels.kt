@@ -5,8 +5,8 @@ import kotlinx.serialization.Serializable
 @Serializable
 data class ScanConfig(
     val maxConcurrency: Int = 120,
-    val tcpTimeoutSec: Double = 2.0,
-    val httpTimeoutSec: Double = 8.0,
+    val tcpTimeoutSec: Double = 1.5,
+    val httpTimeoutSec: Double = 5.0,
     val latencyLimitMs: Double = 5000.0,
     val jitterLimitMs: Double = 220.0,
     val latencySamples: Int = 1,
@@ -22,8 +22,8 @@ data class ScanConfig(
     val downloadUrl: String = "http://speed.cloudflare.com/__down",
     val uploadUrl: String = "http://speed.cloudflare.com/__up",
     val tlsInsecure: Boolean = true,
-    // Lower default: a rejected Xray batch must never block the pipeline for 25s.
-    val xrayStartTimeoutSec: Double = 8.0
+    // Lower default: a rejected Xray batch must never block the pipeline.
+    val xrayStartTimeoutSec: Double = 5.0
 )
 
 enum class ScanPhaseStatus(val label: String) {
@@ -68,7 +68,10 @@ data class ScanStats(
     val duplicates: Int = 0,
     val tcpAlive: Int = 0,
     val lowLatency: Int = 0,
-    val verified: Int = 0
+    val verified: Int = 0,
+    // Live counter: nodes that can still become VERIFIED. It starts at the
+    // initial extraction count and counts down as configs fail each stage.
+    val remaining: Int = 0
 )
 
 enum class LogLevel(val badge: String) {

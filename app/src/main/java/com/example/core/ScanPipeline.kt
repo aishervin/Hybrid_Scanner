@@ -87,6 +87,9 @@ class ScanPipeline(
         val tcpSem = Semaphore(config.maxConcurrency.coerceIn(1, 256))
         val tcpDone = AtomicInteger(0)
         val tcpTimeoutMs = (config.tcpTimeoutSec * 1000).toInt().coerceIn(500, 20000)
+        // Push a fresh snapshot every ~2% of the list so the on-screen
+        // counter visibly counts down while TCP probes are still running.
+        val liveUpdateEvery = maxOf(1, uniqueList.size / 50)
 
         val tcpResults = uniqueList.map { node ->
             async(Dispatchers.IO) {
@@ -96,12 +99,26 @@ class ScanPipeline(
                     logTcp(updated)
                     val done = tcpDone.incrementAndGet()
                     callbacks.onStageProgress(PipelineStage.TCP, done, uniqueList.size)
+                    if (done % liveUpdateEvery == 0 || done == uniqueList.size) {
+                        val snapshot = synchronized(nodeMap) {
+                            nodeMap[updated.signature] = updated
+                            nodeMap.values.toList()
+                        }
+                        callbacks.onNodesUpdated(
+                            snapshot,
+                            stats.copy(tcpAlive = snapshot.count { it.tcpOk })
+                        )
+                    } else {
+                        synchronized(nodeMap) { nodeMap[updated.signature] = updated }
+                    }
                     updated
                 }
             }
         }.awaitAll()
 
-        for (n in tcpResults) nodeMap[n.signature] = n
+        synchronized(nodeMap) {
+            for (n in tcpResults) nodeMap[n.signature] = n
+        }
         val tcpAlive = tcpResults.filter { it.tcpOk }
         stats = stats.copy(tcpAlive = tcpAlive.size)
         callbacks.onNodesUpdated(nodeMap.values.toList(), stats)
@@ -253,43 +270,80 @@ class ScanPipeline(
         batch: List<ProxyNode>,
         nodeMap: MutableMap<String, ProxyNode>
     ): Map<String, Int> {
-        return try {
-            engine.startBatch(batch)
+        // Fast path: the whole batch starts on the first try.
+        try {
+            return engine.startBatch(batch)
         } catch (e: CancellationException) {
             throw e
-        } catch (e: Throwable) {
-            if (batch.size <= 1) {
-                batch.firstOrNull()?.let {
-                    nodeMap[it.signature] = it.copy(
+        } catch (_: Throwable) {
+            // Fall through to bisection.
+        }
+
+        if (batch.size <= 1) {
+            batch.firstOrNull()?.let {
+                nodeMap[it.signature] = it.copy(
+                    status = NodeStatus.BRAINDEAD,
+                    note = "invalid config — rejected by Xray"
+                )
+            }
+            return emptyMap()
+        }
+
+        // Bisection instead of testing every node one by one. With one bad
+        // config in a batch of 24 this is ~10 Xray starts instead of 24.
+        callbacks.onLog("Isolating bad config(s) in batch of ${batch.size}…", LogLevel.INFO)
+        val good = mutableListOf<ProxyNode>()
+
+        suspend fun probe(nodes: List<ProxyNode>) {
+            if (nodes.isEmpty()) return
+            currentCoroutineContext().ensureActive()
+            if (nodes.size == 1) {
+                val node = nodes.first()
+                val ok = try {
+                    val ports = engine.startBatch(listOf(node))
+                    engine.stop()
+                    ports.isNotEmpty()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Throwable) {
+                    false
+                }
+                if (ok) {
+                    good.add(node)
+                } else {
+                    nodeMap[node.signature] = node.copy(
                         status = NodeStatus.BRAINDEAD,
-                        note = "Xray rejected: ${e.message?.take(60) ?: "invalid"}"
+                        note = "invalid config — rejected by Xray"
                     )
                 }
-                emptyMap()
-            } else {
-                callbacks.onLog("Isolating bad config in batch of ${batch.size}...", LogLevel.INFO)
-                val validNodes = mutableListOf<ProxyNode>()
-                for (n in batch) {
-                    val singleOk = runCatching {
-                        val map = engine.startBatch(listOf(n))
-                        engine.stop()
-                        map.isNotEmpty()
-                    }.getOrDefault(false)
-                    if (singleOk) {
-                        validNodes.add(n)
-                    } else {
-                        nodeMap[n.signature] = n.copy(
-                            status = NodeStatus.BRAINDEAD,
-                            note = "invalid config — rejected by Xray"
-                        )
-                    }
-                }
-                if (validNodes.isEmpty()) {
-                    emptyMap()
-                } else {
-                    runCatching { engine.startBatch(validNodes) }.getOrDefault(emptyMap())
-                }
+                return
             }
+            val okAll = try {
+                val ports = engine.startBatch(nodes)
+                engine.stop()
+                ports.size == nodes.size
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                false
+            }
+            if (okAll) {
+                good.addAll(nodes)
+                return
+            }
+            val mid = nodes.size / 2
+            probe(nodes.subList(0, mid))
+            probe(nodes.subList(mid, nodes.size))
+        }
+
+        probe(batch)
+        if (good.isEmpty()) return emptyMap()
+        return try {
+            engine.startBatch(good)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            emptyMap()
         }
     }
 
@@ -389,7 +443,7 @@ class ScanPipeline(
     }
 
     private fun measureLatency(node: ProxyNode, port: Int): ProxyNode {
-        val client = proxiedClient(port, minOf(config.httpTimeoutSec, 8.0))
+        val client = proxiedClient(port, minOf(config.httpTimeoutSec, 5.0))
         val samples = mutableListOf<Double>()
 
         for (url in config.testUrls) {

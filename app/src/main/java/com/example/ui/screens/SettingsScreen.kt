@@ -1,6 +1,7 @@
 package com.example.ui.screens
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -9,7 +10,6 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
@@ -23,8 +23,14 @@ import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -50,12 +56,13 @@ fun SettingsScreen(
     xrayVersion: String,
     onUpdateConfig: (ScanConfig) -> Unit,
     onResetDefaults: () -> Unit,
+    scrollState: ScrollState,
     modifier: Modifier = Modifier
 ) {
     Column(
         modifier = modifier
             .fillMaxSize()
-            .verticalScroll(rememberScrollState())
+            .verticalScroll(scrollState)
             .padding(horizontal = 16.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
@@ -80,8 +87,8 @@ fun SettingsScreen(
                             onUpdateConfig(
                                 config.copy(
                                     maxConcurrency = 120,
-                                    tcpTimeoutSec = 2.0,
-                                    httpTimeoutSec = 8.0,
+                                    tcpTimeoutSec = 1.5,
+                                    httpTimeoutSec = 5.0,
                                     latencyLimitMs = 5000.0,
                                     latencySamples = 1,
                                     downloadBytes = 32768,
@@ -272,11 +279,22 @@ private fun TuningNumberField(
     modifier: Modifier = Modifier,
     isDecimal: Boolean = false
 ) {
+    // Keep the raw text locally so deleting a digit doesn't instantly snap
+    // back to the old value while the user is typing. Only sync from the
+    // external config when the field is not focused (presets / reset).
+    var text by remember { mutableStateOf(value) }
+    var focused by remember { mutableStateOf(false) }
+    LaunchedEffect(value, focused) {
+        if (!focused) text = value
+    }
     Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(5.dp)) {
         Text(text = label, style = MaterialTheme.typography.labelSmall, color = TextMuted)
         OutlinedTextField(
-            value = value,
-            onValueChange = onValueChange,
+            value = text,
+            onValueChange = {
+                text = it
+                onValueChange(it)
+            },
             singleLine = true,
             keyboardOptions = KeyboardOptions(
                 keyboardType = if (isDecimal) KeyboardType.Decimal else KeyboardType.Number
@@ -289,7 +307,9 @@ private fun TuningNumberField(
                 focusedBorderColor = GoldAccent,
                 unfocusedBorderColor = GoldBorder
             ),
-            modifier = Modifier.fillMaxWidth()
+            modifier = Modifier
+                .fillMaxWidth()
+                .onFocusChanged { focused = it.isFocused }
         )
     }
 }
@@ -300,11 +320,19 @@ private fun TuningTextField(
     value: String,
     onValueChange: (String) -> Unit
 ) {
+    var text by remember { mutableStateOf(value) }
+    var focused by remember { mutableStateOf(false) }
+    LaunchedEffect(value, focused) {
+        if (!focused) text = value
+    }
     Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
         Text(text = label, style = MaterialTheme.typography.labelSmall, color = TextMuted)
         OutlinedTextField(
-            value = value,
-            onValueChange = onValueChange,
+            value = text,
+            onValueChange = {
+                text = it
+                onValueChange(it)
+            },
             singleLine = true,
             textStyle = TextStyle(fontFamily = JetBrainsMonoFamily, fontSize = 12.sp, color = TextPrimary),
             shape = RoundedCornerShape(12.dp),
@@ -314,7 +342,9 @@ private fun TuningTextField(
                 focusedBorderColor = GoldAccent,
                 unfocusedBorderColor = GoldBorder
             ),
-            modifier = Modifier.fillMaxWidth()
+            modifier = Modifier
+                .fillMaxWidth()
+                .onFocusChanged { focused = it.isFocused }
         )
     }
 }

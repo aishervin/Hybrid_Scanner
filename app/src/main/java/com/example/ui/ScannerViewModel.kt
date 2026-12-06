@@ -325,7 +325,8 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
                         allNodes = summary.nodes,
                         stats = ScanStats(
                             total = summary.rawDiscoveredCount,
-                            unique = summary.nodes.size
+                            unique = summary.nodes.size,
+                            remaining = summary.nodes.size
                         ),
                         resultMode = ResultMode.EXTRACTED,
                         resultHint = if (summary.extractedUris.isNotEmpty()) {
@@ -386,7 +387,15 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
                     verifiedUris = emptyList(),
                     resultMode = ResultMode.EXTRACTED,
                     showScanStats = true,
-                    stats = ScanStats(),
+                    // Seed the countdown so it never flashes 0 before the
+                    // first pipeline callback arrives.
+                    stats = ScanStats(
+                        remaining = if (state.extractedUris.isNotEmpty()) {
+                            state.extractedUris.size
+                        } else {
+                            state.allNodes.size
+                        }
+                    ),
                     stages = resetStages(),
                     resultHint = "Running 3-stage Hybrid Scan (TCP -> Xray Ping -> Real Payload)..."
                 )
@@ -426,21 +435,12 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
                         _uiState.update { cur ->
                             val nextStages = cur.stages.toMutableMap()
                             nextStages[stage] = StageProgress(stage, StageState.ACTIVE, done, total)
-                            val summary = listOf(PipelineStage.TCP, PipelineStage.LATENCY, PipelineStage.PAYLOAD)
-                                .joinToString(" · ") { s ->
-                                    val p = nextStages[s] ?: StageProgress(s)
-                                    val short = when (s) {
-                                        PipelineStage.TCP -> "TCP"
-                                        PipelineStage.LATENCY -> "PING"
-                                        PipelineStage.PAYLOAD -> "PAY"
-                                    }
-                                    "$short ${p.done}/${p.total}"
-                                }
                             cur.copy(
                                 stages = nextStages,
                                 overallProgress = pct.coerceIn(0f, 1f),
-                                // Live, always-changing title for the monitor header.
-                                termStatusText = "$stageLabel $done/$total  [$summary]"
+                                // Short, single-line title so the three window
+                                // dots and the live indicator never get pushed.
+                                termStatusText = "$stageLabel $done/$total"
                             )
                         }
                     }
@@ -454,8 +454,16 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
                     }
 
                     override fun onNodesUpdated(nodes: List<ProxyNode>, stats: ScanStats) {
+                        val remaining = nodes.count {
+                            it.status == NodeStatus.PENDING ||
+                                it.status == NodeStatus.ALIVE ||
+                                it.status == NodeStatus.VERIFIED
+                        }
                         _uiState.update { cur ->
-                            cur.copy(allNodes = nodes, stats = stats)
+                            cur.copy(
+                                allNodes = nodes,
+                                stats = stats.copy(remaining = remaining)
+                            )
                         }
                     }
                 }

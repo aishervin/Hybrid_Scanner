@@ -736,10 +736,15 @@ private fun MonitorAndResultsPanel(
                     .fillMaxWidth()
                     .background(Color(0xFF0B0C10))
                     .padding(horizontal = 14.dp, vertical = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                // Fixed-width traffic lights, then the status takes the
+                // remaining space, then a fixed live indicator. This keeps
+                // everything aligned no matter how long the status is.
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.width(45.dp)
+                ) {
                     Box(modifier = Modifier.size(9.dp).clip(CircleShape).background(Color(0xFFFF5F56)))
                     Box(modifier = Modifier.size(9.dp).clip(CircleShape).background(Color(0xFFFFBD2E)))
                     Box(modifier = Modifier.size(9.dp).clip(CircleShape).background(Color(0xFF27C93F)))
@@ -752,7 +757,9 @@ private fun MonitorAndResultsPanel(
                     letterSpacing = 0.8.sp,
                     color = Color(0xFFA0A7B4),
                     maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
+                    overflow = TextOverflow.Ellipsis,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.weight(1f).padding(horizontal = 8.dp)
                 )
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
@@ -849,7 +856,11 @@ private fun MonitorAndResultsPanel(
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 Text(
-                    text = if (uiState.resultMode == ResultMode.VERIFIED) "REAL PAYLOAD VERIFIED" else "EXTRACTED CONFIGS",
+                    text = when {
+                        uiState.isHybridRunning -> "REMAINING CANDIDATES"
+                        uiState.resultMode == ResultMode.VERIFIED -> "REAL PAYLOAD VERIFIED"
+                        else -> "EXTRACTED CONFIGS"
+                    },
                     fontFamily = InterFontFamily,
                     fontWeight = FontWeight.Bold,
                     fontSize = 12.sp,
@@ -876,9 +887,15 @@ private fun MonitorAndResultsPanel(
                 }
             }
 
-            // Giant Gold Monospace Score
+            // Giant Gold Monospace Score. While scanning it counts DOWN from
+            // the initial extraction count as configs are eliminated.
+            val displayCount = if (uiState.isHybridRunning) {
+                uiState.stats.remaining
+            } else {
+                uiState.activeCount
+            }
             Text(
-                text = uiState.activeCount.toString(),
+                text = displayCount.toString(),
                 style = TextStyle(
                     fontFamily = JetBrainsMonoFamily,
                     fontWeight = FontWeight.Black,
@@ -1130,6 +1147,19 @@ private fun StageChip(
         StageState.ACTIVE -> Triple(GoldAccent, GoldAccent, GoldTint)
         StageState.DONE -> Triple(StatusGood.copy(alpha = 0.45f), StatusGood, StatusGoodBg)
     }
+    // Pulsing border on the running stage so it visibly feels "active".
+    val pulse by rememberInfiniteTransition(label = "stagePulse").animateFloat(
+        initialValue = 0.25f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(tween(650), RepeatMode.Reverse),
+        label = "stagePulseAlpha"
+    )
+    val borderColor = if (progress.state == StageState.ACTIVE) {
+        GoldAccent.copy(alpha = pulse)
+    } else {
+        border
+    }
+    val borderWidth = if (progress.state == StageState.ACTIVE) 1.5.dp else 1.dp
     val countText = when {
         progress.state == StageState.IDLE -> "—"
         progress.state == StageState.DONE -> "${progress.done}"
@@ -1141,7 +1171,7 @@ private fun StageChip(
         modifier = modifier
             .clip(RoundedCornerShape(8.dp))
             .background(bg)
-            .border(1.dp, border, RoundedCornerShape(8.dp))
+            .border(borderWidth, borderColor, RoundedCornerShape(8.dp))
     ) {
         Row(
             modifier = Modifier

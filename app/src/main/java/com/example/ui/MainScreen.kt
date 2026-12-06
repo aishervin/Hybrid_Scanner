@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Analytics
@@ -101,6 +102,9 @@ fun MainScreen(viewModel: ScannerViewModel = viewModel()) {
     val backStack by navController.currentBackStackEntryAsState()
     val currentDest = backStack?.destination?.route
     val snackbarHostState = remember { SnackbarHostState() }
+    // Hoisted here (outside the NavHost) so the Settings page keeps its
+    // scroll position when switching tabs instead of jumping to the top.
+    val settingsScrollState = rememberScrollState()
 
     LaunchedEffect(uiState.toastMessage) {
         val msg = uiState.toastMessage
@@ -239,8 +243,6 @@ fun MainScreen(viewModel: ScannerViewModel = viewModel()) {
                             composable<AppRoute.Nodes> {
                                 NodesScreen(
                                     uiState = uiState,
-                                    onFilterChange = viewModel::updateNodeFilter,
-                                    onStatusFilterChange = viewModel::updateNodeStatusFilter,
                                     onNotify = viewModel::notifyToast
                                 )
                             }
@@ -250,7 +252,8 @@ fun MainScreen(viewModel: ScannerViewModel = viewModel()) {
                                     xrayReady = uiState.xrayReady,
                                     xrayVersion = uiState.xrayVersion,
                                     onUpdateConfig = viewModel::updateScanConfig,
-                                    onResetDefaults = viewModel::resetConfigDefaults
+                                    onResetDefaults = viewModel::resetConfigDefaults,
+                                    scrollState = settingsScrollState
                                 )
                             }
                         }

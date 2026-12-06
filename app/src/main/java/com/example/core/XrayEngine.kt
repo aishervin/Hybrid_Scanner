@@ -124,8 +124,10 @@ class XrayEngine(
             val resp = decodeResponse(native("") { LibXray.runXrayFromJSON(reqB64) })
 
             if (resp.success) {
+                // Cap the wait even for configs persisted with the old 8s
+                // default: a batch that is not up in ~6s is not usable.
                 val deadlineMs = System.currentTimeMillis() +
-                    (config.xrayStartTimeoutSec.coerceIn(1.0, 30.0) * 1000).toLong()
+                    (config.xrayStartTimeoutSec.coerceIn(1.0, 6.0) * 1000).toLong()
                 while (System.currentTimeMillis() < deadlineMs) {
                     if (ports.all { isPortOpen(it) }) {
                         return active.zip(ports).associate { (n, p) -> n.signature to p }
