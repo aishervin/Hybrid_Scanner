@@ -1,0 +1,5 @@
+-keep class libXray.** { *; }
+-keep class go.** { *; }
+-dontwarn libXray.**
+-dontwarn go.**
+-keepattributes *Annotation*,Signature,InnerClasses,EnclosingMethod

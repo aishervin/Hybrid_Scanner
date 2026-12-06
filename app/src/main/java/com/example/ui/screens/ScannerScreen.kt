@@ -1,0 +1,1283 @@
+package com.example.ui.screens
+
+import android.content.Intent
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.AttachFile
+import androidx.compose.material.icons.outlined.ContentCopy
+import androidx.compose.material.icons.outlined.Download
+import androidx.compose.material.icons.outlined.Shield
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.VerifiedUser
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.scale
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.example.R
+import com.example.core.SubscriptionExporter
+import com.example.model.LogLevel
+import com.example.model.PipelineStage
+import com.example.model.ResultMode
+import com.example.model.StageProgress
+import com.example.model.StageState
+import com.example.model.TerminalLogEntry
+import com.example.ui.ScannerUiState
+import com.example.ui.components.GlassPanel
+import com.example.ui.theme.GoldAccent
+import com.example.ui.theme.GoldBorder
+import com.example.ui.theme.GoldBright
+import com.example.ui.theme.GoldTint
+import com.example.ui.theme.InterFontFamily
+import com.example.ui.theme.JetBrainsMonoFamily
+import com.example.ui.theme.StatusBad
+import com.example.ui.theme.StatusBadBg
+import com.example.ui.theme.StatusGood
+import com.example.ui.theme.StatusGoodBg
+import com.example.ui.theme.StatusInfo
+import com.example.ui.theme.StatusInfoBg
+import com.example.ui.theme.StatusWarn
+import com.example.ui.theme.SubtleBorder
+import com.example.ui.theme.SurfaceInput
+import com.example.ui.theme.SurfaceTerminal
+import com.example.ui.theme.TextDim
+import com.example.ui.theme.TextMuted
+import com.example.ui.theme.TextPrimary
+
+private val NUMBER_REGEX = Regex("\\b\\d+(?:\\.\\d+)?(?:ms|KB|KB/s|%)?\\b")
+private val URL_REGEX = Regex("https?://[^\\s]+")
+
+@Composable
+fun ScannerScreen(
+    uiState: ScannerUiState,
+    onRawInputChange: (String) -> Unit,
+    onAttachFile: (String, String, Int) -> Unit,
+    onRemarkChange: (String) -> Unit,
+    onMaxOutputChange: (String) -> Unit,
+    onToggleProtocol: (String) -> Unit,
+    onToggleTransport: (String) -> Unit,
+    onStartExtraction: () -> Unit,
+    onStartHybridScan: () -> Unit,
+    onCancelOperation: () -> Unit,
+    onClearTerminal: () -> Unit,
+    onSetResultMode: (ResultMode) -> Unit,
+    onExportContent: (SubscriptionExporter.Format) -> String,
+    onNotify: (String) -> Unit,
+    onLog: (String, LogLevel) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val context = LocalContext.current
+    val clipboard = LocalClipboardManager.current
+    var exportBase64 by remember { mutableStateOf(false) }
+
+    val openDocLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        if (uri != null) {
+            runCatching {
+                val content = context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() } ?: ""
+                val name = uri.lastPathSegment?.substringAfterLast('/') ?: "configs.txt"
+                onAttachFile(name, content, content.toByteArray().size)
+            }.onFailure {
+                onNotify("Could not read file: ${it.message}")
+            }
+        }
+    }
+
+    val createDocLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("text/plain")
+    ) { uri: Uri? ->
+        if (uri != null) {
+            runCatching {
+                val fmt = if (exportBase64) SubscriptionExporter.Format.BASE64 else SubscriptionExporter.Format.RAW
+                val text = onExportContent(fmt) + "\n"
+                context.contentResolver.openOutputStream(uri)?.use { out ->
+                    out.write(text.toByteArray(Charsets.UTF_8))
+                }
+                onLog("Payload exported (${uiState.activeCount} configs).", LogLevel.OK)
+                onNotify("Saved ${uiState.activeCount} configs")
+            }.onFailure {
+                onNotify("Export failed: ${it.message}")
+            }
+        }
+    }
+
+    val copyPayload: () -> Unit = {
+        val fmt = if (exportBase64) SubscriptionExporter.Format.BASE64 else SubscriptionExporter.Format.RAW
+        val text = onExportContent(fmt)
+        if (text.isNotBlank()) {
+            clipboard.setText(AnnotatedString(text))
+            val modeName = if (uiState.resultMode == ResultMode.VERIFIED) "Verified" else "Extracted"
+            onLog("$modeName payload copied to clipboard (${uiState.activeCount}).", LogLevel.OK)
+            onNotify("Copied ${uiState.activeCount} configs")
+        }
+    }
+
+    val downloadPayload: () -> Unit = {
+        val prefix = if (uiState.resultMode == ResultMode.VERIFIED) "SHEN_Hybrid_Verified_" else "SHEN_Sub_Extracted_"
+        createDocLauncher.launch("${prefix}${System.currentTimeMillis()}.txt")
+    }
+
+    val scrollState = rememberScrollState()
+
+    Column(
+        modifier = modifier
+            .fillMaxSize()
+            .verticalScroll(scrollState)
+            .padding(horizontal = 16.dp, vertical = 10.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(20.dp)
+    ) {
+        // Brand Header faithfully matching SHΞN™ SPLITTΞR screenshot
+        Column(
+            modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Image(
+                    painter = painterResource(id = R.drawable.shen_emblem),
+                    contentDescription = "SHEN Emblem",
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier.size(34.dp)
+                )
+                Text(
+                    text = stringResource(R.string.brand_name),
+                    style = TextStyle(
+                        fontFamily = InterFontFamily,
+                        fontWeight = FontWeight.Black,
+                        fontSize = 29.sp,
+                        letterSpacing = 2.2.sp,
+                        brush = Brush.verticalGradient(listOf(Color.White, Color(0xFFDADDE5)))
+                    )
+                )
+            }
+            Text(
+                text = stringResource(R.string.brand_splitter),
+                style = TextStyle(
+                    fontFamily = InterFontFamily,
+                    fontWeight = FontWeight.Black,
+                    fontSize = 31.sp,
+                    letterSpacing = 3.2.sp,
+                    brush = Brush.verticalGradient(listOf(GoldBright, GoldAccent))
+                ),
+                textAlign = TextAlign.Center
+            )
+            Spacer(modifier = Modifier.height(5.dp))
+            Text(
+                text = stringResource(R.string.brand_subtitle),
+                fontFamily = InterFontFamily,
+                fontWeight = FontWeight.Bold,
+                fontSize = 10.sp,
+                letterSpacing = 3.sp,
+                color = GoldAccent.copy(alpha = 0.88f),
+                textAlign = TextAlign.Center
+            )
+        }
+
+        BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+            val isWide = maxWidth >= 840.dp
+            if (isWide) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(20.dp),
+                    verticalAlignment = Alignment.Top
+                ) {
+                    ConfigPanel(
+                        uiState = uiState,
+                        isTablet = true,
+                        onRawInputChange = onRawInputChange,
+                        onPickFile = { openDocLauncher.launch(arrayOf("text/*", "application/json", "*/*")) },
+                        onRemarkChange = onRemarkChange,
+                        onMaxOutputChange = onMaxOutputChange,
+                        onToggleProtocol = onToggleProtocol,
+                        onToggleTransport = onToggleTransport,
+                        onStartExtraction = onStartExtraction,
+                        modifier = Modifier.weight(1f)
+                    )
+                    MonitorAndResultsPanel(
+                        uiState = uiState,
+                        isTablet = true,
+                        exportBase64 = exportBase64,
+                        onToggleExportFormat = { exportBase64 = !exportBase64 },
+                        onStartHybridScan = onStartHybridScan,
+                        onCancelOperation = onCancelOperation,
+                        onClearTerminal = onClearTerminal,
+                        onSetResultMode = onSetResultMode,
+                        onCopy = copyPayload,
+                        onDownload = downloadPayload,
+                        modifier = Modifier.weight(1.08f)
+                    )
+                }
+            } else {
+                Column(
+                    modifier = Modifier.widthIn(max = 580.dp).fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(20.dp)
+                ) {
+                    ConfigPanel(
+                        uiState = uiState,
+                        isTablet = false,
+                        onRawInputChange = onRawInputChange,
+                        onPickFile = { openDocLauncher.launch(arrayOf("text/*", "application/json", "*/*")) },
+                        onRemarkChange = onRemarkChange,
+                        onMaxOutputChange = onMaxOutputChange,
+                        onToggleProtocol = onToggleProtocol,
+                        onToggleTransport = onToggleTransport,
+                        onStartExtraction = onStartExtraction
+                    )
+                    MonitorAndResultsPanel(
+                        uiState = uiState,
+                        isTablet = false,
+                        exportBase64 = exportBase64,
+                        onToggleExportFormat = { exportBase64 = !exportBase64 },
+                        onStartHybridScan = onStartHybridScan,
+                        onCancelOperation = onCancelOperation,
+                        onClearTerminal = onClearTerminal,
+                        onSetResultMode = onSetResultMode,
+                        onCopy = copyPayload,
+                        onDownload = downloadPayload
+                    )
+                }
+            }
+        }
+
+        // Centered EXCLUSIVE ☬SHΞN™ MADE pill footer
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(top = 4.dp, bottom = 18.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Surface(
+                shape = RoundedCornerShape(99.dp),
+                color = Color(0xCC0D0F14),
+                border = BorderStroke(1.dp, GoldBorder),
+                modifier = Modifier
+                    .minimumInteractiveComponentSize()
+                    .testTag("footer_telegram_button")
+                    .clickable {
+                        runCatching {
+                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://t.me/shervini")))
+                        }
+                    }
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 24.dp, vertical = 11.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Image(
+                        painter = painterResource(id = R.drawable.shen_emblem),
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Text(
+                        text = stringResource(R.string.footer_badge),
+                        fontFamily = JetBrainsMonoFamily,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 11.sp,
+                        letterSpacing = 1.6.sp,
+                        color = GoldAccent
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ConfigPanel(
+    uiState: ScannerUiState,
+    isTablet: Boolean,
+    onRawInputChange: (String) -> Unit,
+    onPickFile: () -> Unit,
+    onRemarkChange: (String) -> Unit,
+    onMaxOutputChange: (String) -> Unit,
+    onToggleProtocol: (String) -> Unit,
+    onToggleTransport: (String) -> Unit,
+    onStartExtraction: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val fieldColors = OutlinedTextFieldDefaults.colors(
+        focusedContainerColor = Color(0xFF07080C),
+        unfocusedContainerColor = Color(0xFF07080C),
+        focusedBorderColor = GoldAccent,
+        unfocusedBorderColor = Color(0x28C9A227),
+        focusedTextColor = TextPrimary,
+        unfocusedTextColor = TextPrimary,
+        cursorColor = GoldBright
+    )
+
+    GlassPanel(
+        title = "SYSTEM CONFIGURATION",
+        modifier = modifier
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
+                FieldHeading(stringResource(R.string.input_label))
+                Box(modifier = Modifier.fillMaxWidth()) {
+                    OutlinedTextField(
+                        value = uiState.rawInput,
+                        onValueChange = onRawInputChange,
+                        placeholder = {
+                            Text(
+                                text = stringResource(R.string.input_placeholder),
+                                fontSize = 12.sp,
+                                lineHeight = 18.sp,
+                                color = TextMuted.copy(alpha = 0.55f),
+                                modifier = Modifier.padding(end = 36.dp)
+                            )
+                        },
+                        textStyle = TextStyle(
+                            fontFamily = JetBrainsMonoFamily,
+                            fontSize = 12.sp,
+                            lineHeight = 18.sp,
+                            color = TextPrimary
+                        ),
+                        minLines = 4,
+                        maxLines = 7,
+                        shape = RoundedCornerShape(14.dp),
+                        colors = fieldColors,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("subscription_input")
+                    )
+                    IconButton(
+                        onClick = onPickFile,
+                        modifier = Modifier
+                            .align(Alignment.BottomEnd)
+                            .padding(4.dp)
+                            .minimumInteractiveComponentSize()
+                            .testTag("attach_file_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.AttachFile,
+                            contentDescription = "Attach subscription file",
+                            tint = GoldBright.copy(alpha = 0.85f),
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                }
+            }
+
+            if (isTablet) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    RemarkField(
+                        value = uiState.remark,
+                        onValueChange = onRemarkChange,
+                        fieldColors = fieldColors,
+                        modifier = Modifier.weight(1.45f)
+                    )
+                    MaxOutputField(
+                        value = uiState.maxOutputText,
+                        onValueChange = onMaxOutputChange,
+                        fieldColors = fieldColors,
+                        modifier = Modifier.weight(0.75f)
+                    )
+                }
+            } else {
+                // Full-width stacked fields matching mobile screenshot
+                RemarkField(
+                    value = uiState.remark,
+                    onValueChange = onRemarkChange,
+                    fieldColors = fieldColors,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                MaxOutputField(
+                    value = uiState.maxOutputText,
+                    onValueChange = onMaxOutputChange,
+                    fieldColors = fieldColors,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                FieldHeading(stringResource(R.string.allowed_protocols))
+                UniformThreeColumnGrid(
+                    items = uiState.protocols,
+                    idOf = { it.id },
+                    labelOf = { it.label },
+                    selectedOf = { it.selected },
+                    tagPrefix = "proto",
+                    onToggle = onToggleProtocol
+                )
+            }
+
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                FieldHeading(stringResource(R.string.allowed_transports))
+                UniformThreeColumnGrid(
+                    items = uiState.transports,
+                    idOf = { it.id },
+                    labelOf = { it.label },
+                    selectedOf = { it.selected },
+                    tagPrefix = "transport",
+                    onToggle = onToggleTransport
+                )
+            }
+
+            Spacer(modifier = Modifier.height(2.dp))
+
+            OutlinedButton(
+                onClick = onStartExtraction,
+                enabled = !uiState.isBusy,
+                shape = RoundedCornerShape(12.dp),
+                border = BorderStroke(1.5.dp, if (uiState.isBusy) SubtleBorder else GoldAccent),
+                colors = ButtonDefaults.outlinedButtonColors(
+                    containerColor = if (uiState.isExtracting) GoldTint else Color(0xFF0B0C10),
+                    contentColor = GoldBright,
+                    disabledContentColor = TextDim
+                ),
+                contentPadding = PaddingValues(vertical = 15.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .minimumInteractiveComponentSize()
+                    .testTag("start_extract_button")
+            ) {
+                Text(
+                    text = if (uiState.isExtracting) stringResource(R.string.btn_running) else stringResource(R.string.btn_start),
+                    fontFamily = InterFontFamily,
+                    fontWeight = FontWeight.Black,
+                    fontSize = 14.sp,
+                    letterSpacing = 1.5.sp
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun FieldHeading(text: String) {
+    Text(
+        text = text,
+        fontFamily = InterFontFamily,
+        fontWeight = FontWeight.Bold,
+        fontSize = 11.sp,
+        letterSpacing = 0.7.sp,
+        color = Color(0xFFB3B8C4)
+    )
+}
+
+@Composable
+private fun RemarkField(
+    value: String,
+    onValueChange: (String) -> Unit,
+    fieldColors: androidx.compose.material3.TextFieldColors,
+    modifier: Modifier = Modifier
+) {
+    Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(7.dp)) {
+        FieldHeading(stringResource(R.string.remark_label))
+        OutlinedTextField(
+            value = value,
+            onValueChange = onValueChange,
+            singleLine = true,
+            textStyle = TextStyle(
+                fontFamily = JetBrainsMonoFamily,
+                fontSize = 13.sp,
+                color = TextPrimary
+            ),
+            shape = RoundedCornerShape(12.dp),
+            colors = fieldColors,
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("remark_input")
+        )
+    }
+}
+
+@Composable
+private fun MaxOutputField(
+    value: String,
+    onValueChange: (String) -> Unit,
+    fieldColors: androidx.compose.material3.TextFieldColors,
+    modifier: Modifier = Modifier
+) {
+    Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(7.dp)) {
+        FieldHeading(stringResource(R.string.max_output_label))
+        OutlinedTextField(
+            value = value,
+            onValueChange = onValueChange,
+            singleLine = true,
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+            textStyle = TextStyle(
+                fontFamily = JetBrainsMonoFamily,
+                fontSize = 13.sp,
+                color = TextPrimary
+            ),
+            shape = RoundedCornerShape(12.dp),
+            colors = fieldColors,
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("max_output_input")
+        )
+    }
+}
+
+@Composable
+private fun <T> UniformThreeColumnGrid(
+    items: List<T>,
+    idOf: (T) -> String,
+    labelOf: (T) -> String,
+    selectedOf: (T) -> Boolean,
+    tagPrefix: String,
+    onToggle: (String) -> Unit
+) {
+    val rows = remember(items) { items.chunked(3) }
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        rows.forEach { rowItems ->
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                rowItems.forEach { item ->
+                    val itemId = idOf(item)
+                    SelectableGridPill(
+                        label = labelOf(item),
+                        selected = selectedOf(item),
+                        onClick = { onToggle(itemId) },
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("${tagPrefix}_${itemId}")
+                    )
+                }
+                repeat(3 - rowItems.size) {
+                    Spacer(modifier = Modifier.weight(1f))
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SelectableGridPill(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val bg = if (selected) GoldTint else Color(0xFF0A0B0F)
+    val border = if (selected) GoldAccent else Color(0x20FFFFFF)
+    val fg = if (selected) GoldBright else Color(0xFF8D93A0)
+
+    Box(
+        modifier = modifier
+            .height(42.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .background(bg)
+            .border(if (selected) 1.2.dp else 1.dp, border, RoundedCornerShape(10.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 4.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = label,
+            fontFamily = JetBrainsMonoFamily,
+            fontWeight = FontWeight.Bold,
+            fontSize = 10.sp,
+            color = fg,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            textAlign = TextAlign.Center
+        )
+    }
+}
+
+@Composable
+private fun MonitorAndResultsPanel(
+    uiState: ScannerUiState,
+    isTablet: Boolean,
+    exportBase64: Boolean,
+    onToggleExportFormat: () -> Unit,
+    onStartHybridScan: () -> Unit,
+    onCancelOperation: () -> Unit,
+    onClearTerminal: () -> Unit,
+    onSetResultMode: (ResultMode) -> Unit,
+    onCopy: () -> Unit,
+    onDownload: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val listState = rememberLazyListState()
+    LaunchedEffect(uiState.logs.size) {
+        if (uiState.logs.isNotEmpty()) {
+            listState.animateScrollToItem(uiState.logs.lastIndex)
+        }
+    }
+
+    val bumpScale by animateFloatAsState(
+        targetValue = if (uiState.activeCount > 0) 1f else 0.96f,
+        animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
+        label = "scoreScale"
+    )
+
+    GlassPanel(
+        title = stringResource(R.string.monitor_title),
+        leadingDot = false,
+        leadingContent = {
+            Text(
+                text = "><",
+                fontFamily = JetBrainsMonoFamily,
+                fontWeight = FontWeight.Black,
+                fontSize = 14.sp,
+                color = GoldAccent
+            )
+        },
+        contentPadding = false,
+        headerAction = {
+            Surface(
+                shape = RoundedCornerShape(8.dp),
+                color = Color(0xFF090A0E),
+                border = BorderStroke(1.dp, SubtleBorder),
+                modifier = Modifier
+                    .clickable(onClick = onClearTerminal)
+                    .testTag("clear_terminal_button")
+            ) {
+                Text(
+                    text = stringResource(R.string.btn_clear),
+                    fontFamily = JetBrainsMonoFamily,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 10.sp,
+                    color = TextPrimary,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                )
+            }
+        },
+        modifier = modifier
+    ) {
+        // Inner Terminal Frame
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(SurfaceTerminal)
+        ) {
+            // Mac bar + term status
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(Color(0xFF0B0C10))
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Box(modifier = Modifier.size(9.dp).clip(CircleShape).background(Color(0xFFFF5F56)))
+                    Box(modifier = Modifier.size(9.dp).clip(CircleShape).background(Color(0xFFFFBD2E)))
+                    Box(modifier = Modifier.size(9.dp).clip(CircleShape).background(Color(0xFF27C93F)))
+                }
+                Text(
+                    text = uiState.termStatusText,
+                    fontFamily = JetBrainsMonoFamily,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 11.sp,
+                    letterSpacing = 0.8.sp,
+                    color = Color(0xFFA0A7B4),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    val liveColor = when {
+                        uiState.isBusy -> StatusGood
+                        uiState.xrayReady -> GoldAccent
+                        else -> StatusWarn
+                    }
+                    Box(modifier = Modifier.size(6.dp).clip(CircleShape).background(liveColor))
+                    Text(
+                        text = when {
+                            uiState.isBusy -> "live"
+                            uiState.xrayReady -> "ready"
+                            else -> "init"
+                        },
+                        fontFamily = JetBrainsMonoFamily,
+                        fontSize = 10.sp,
+                        color = TextMuted
+                    )
+                }
+            }
+
+            // 3-Stage Strip: TCP | PING | PAYLOAD
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(Color(0xFF07080B))
+                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                StageChip(
+                    label = "TCP",
+                    progress = uiState.stages[PipelineStage.TCP] ?: StageProgress(PipelineStage.TCP),
+                    modifier = Modifier.weight(1f)
+                )
+                StageChip(
+                    label = "PING",
+                    progress = uiState.stages[PipelineStage.LATENCY] ?: StageProgress(PipelineStage.LATENCY),
+                    modifier = Modifier.weight(1f)
+                )
+                StageChip(
+                    label = "PAYLOAD",
+                    progress = uiState.stages[PipelineStage.PAYLOAD] ?: StageProgress(PipelineStage.PAYLOAD),
+                    modifier = Modifier.weight(1f)
+                )
+            }
+
+            // Progress bar
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(2.dp)
+                    .background(Color(0xFF101218))
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth(uiState.overallProgress.coerceIn(0f, 1f))
+                        .height(2.dp)
+                        .background(Brush.horizontalGradient(listOf(GoldBright, GoldAccent)))
+                )
+            }
+
+            // Terminal Console Logs
+            LazyColumn(
+                state = listState,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(235.dp)
+                    .padding(horizontal = 12.dp, vertical = 10.dp)
+                    .testTag("terminal_log_list"),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                items(uiState.logs, key = { it.id }) { entry ->
+                    TerminalLogRow(entry)
+                }
+            }
+        }
+
+        HorizontalDivider(color = GoldBorder.copy(alpha = 0.25f), thickness = 1.dp)
+
+        // Results & Hybrid Scan Section
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(Color(0x9908090D))
+                .padding(horizontal = 16.dp, vertical = 20.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    text = if (uiState.resultMode == ResultMode.VERIFIED) "REAL PAYLOAD VERIFIED" else "EXTRACTED CONFIGS",
+                    fontFamily = InterFontFamily,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 12.sp,
+                    letterSpacing = 0.8.sp,
+                    color = TextMuted
+                )
+                val isVerified = uiState.resultMode == ResultMode.VERIFIED
+                Surface(
+                    shape = RoundedCornerShape(99.dp),
+                    color = if (isVerified) StatusGoodBg else Color(0xFF0A0B0F),
+                    border = BorderStroke(1.dp, if (isVerified) StatusGood.copy(alpha = 0.45f) else SubtleBorder),
+                    modifier = Modifier.clickable(enabled = uiState.verifiedUris.isNotEmpty() && uiState.extractedUris.isNotEmpty()) {
+                        onSetResultMode(if (isVerified) ResultMode.EXTRACTED else ResultMode.VERIFIED)
+                    }
+                ) {
+                    Text(
+                        text = if (isVerified) "VERIFIED" else "RAW",
+                        fontFamily = JetBrainsMonoFamily,
+                        fontWeight = FontWeight.ExtraBold,
+                        fontSize = 10.sp,
+                        color = if (isVerified) StatusGood else TextMuted,
+                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp)
+                    )
+                }
+            }
+
+            // Giant Gold Monospace Score
+            Text(
+                text = uiState.activeCount.toString(),
+                style = TextStyle(
+                    fontFamily = JetBrainsMonoFamily,
+                    fontWeight = FontWeight.Black,
+                    fontSize = 58.sp,
+                    brush = Brush.verticalGradient(listOf(GoldBright, GoldAccent))
+                ),
+                modifier = Modifier
+                    .scale(bumpScale)
+                    .testTag("result_count_text")
+            )
+
+            // 2x2 Stats Grid on Phone / 4-across on Tablet
+            if (isTablet) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    MiniStatBox("PARSED", uiState.stats.total, false, Modifier.weight(1f))
+                    MiniStatBox("TCP", uiState.stats.tcpAlive, false, Modifier.weight(1f))
+                    MiniStatBox("FAST", uiState.stats.lowLatency, false, Modifier.weight(1f))
+                    MiniStatBox("VERIFIED", uiState.stats.verified, true, Modifier.weight(1f))
+                }
+            } else {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        MiniStatBox("PARSED", uiState.stats.total, false, Modifier.weight(1f))
+                        MiniStatBox("TCP", uiState.stats.tcpAlive, false, Modifier.weight(1f))
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        MiniStatBox("FAST", uiState.stats.lowLatency, false, Modifier.weight(1f))
+                        MiniStatBox("VERIFIED", uiState.stats.verified, true, Modifier.weight(1f))
+                    }
+                }
+            }
+
+            // Subtle Centered VPN Notice matching screenshot
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.Center
+            ) {
+                Box(modifier = Modifier.size(6.dp).clip(CircleShape).background(StatusWarn))
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = stringResource(R.string.vpn_warning),
+                    fontSize = 11.sp,
+                    lineHeight = 16.sp,
+                    color = Color(0xFFE0B446),
+                    textAlign = TextAlign.Center
+                )
+            }
+
+            // Primary Hybrid Scan CTA
+            val canRunHybrid = (uiState.extractedUris.isNotEmpty() || uiState.rawInput.isNotBlank()) && !uiState.isBusy
+            val glowAlpha = if (uiState.isHybridRunning) {
+                val pulse = rememberInfiniteTransition(label = "hybrid")
+                pulse.animateFloat(
+                    initialValue = 0.14f,
+                    targetValue = 0.30f,
+                    animationSpec = infiniteRepeatable(tween(900), RepeatMode.Reverse),
+                    label = "hybridGlow"
+                ).value
+            } else {
+                0.18f
+            }
+
+            Button(
+                onClick = onStartHybridScan,
+                enabled = canRunHybrid,
+                shape = RoundedCornerShape(12.dp),
+                border = BorderStroke(1.3.dp, if (canRunHybrid || uiState.isHybridRunning) GoldBright else SubtleBorder),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = if (uiState.isHybridRunning) GoldAccent.copy(alpha = glowAlpha) else Color(0x26C9A227),
+                    contentColor = GoldBright,
+                    disabledContainerColor = SurfaceInput,
+                    disabledContentColor = TextDim
+                ),
+                contentPadding = PaddingValues(vertical = 14.dp, horizontal = 16.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .minimumInteractiveComponentSize()
+                    .testTag("hybrid_scan_button")
+            ) {
+                Icon(
+                    imageVector = if (uiState.verifiedUris.isNotEmpty()) Icons.Rounded.VerifiedUser else Icons.Outlined.Shield,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(modifier = Modifier.width(10.dp))
+                Text(
+                    text = when {
+                        uiState.isHybridRunning -> "HYBRID SCAN RUNNING…"
+                        uiState.verifiedUris.isNotEmpty() -> stringResource(R.string.btn_hybrid_again)
+                        else -> stringResource(R.string.btn_hybrid_scan)
+                    },
+                    fontFamily = InterFontFamily,
+                    fontWeight = FontWeight.ExtraBold,
+                    fontSize = 12.sp,
+                    letterSpacing = 0.8.sp,
+                    textAlign = TextAlign.Center,
+                    lineHeight = 17.sp
+                )
+            }
+
+            AnimatedVisibility(visible = uiState.isBusy) {
+                OutlinedButton(
+                    onClick = onCancelOperation,
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, StatusBad.copy(alpha = 0.55f)),
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        containerColor = StatusBadBg,
+                        contentColor = StatusBad
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .minimumInteractiveComponentSize()
+                        .testTag("cancel_scan_button")
+                ) {
+                    Icon(Icons.Rounded.Close, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = stringResource(R.string.btn_cancel),
+                        fontFamily = InterFontFamily,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 12.sp
+                    )
+                }
+            }
+
+            // Stacked Full-Width Copy & Download Buttons matching screenshot
+            val hasData = uiState.activeCount > 0
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                OutlinedButton(
+                    onClick = onCopy,
+                    enabled = hasData,
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, if (hasData) Color(0x28FFFFFF) else SubtleBorder),
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        containerColor = Color(0xFF0A0B0F),
+                        contentColor = TextPrimary,
+                        disabledContentColor = TextDim
+                    ),
+                    contentPadding = PaddingValues(vertical = 14.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .minimumInteractiveComponentSize()
+                        .testTag("copy_configs_button")
+                ) {
+                    Icon(Icons.Outlined.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = stringResource(R.string.btn_copy),
+                        fontFamily = InterFontFamily,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 12.sp,
+                        letterSpacing = 0.8.sp
+                    )
+                }
+
+                OutlinedButton(
+                    onClick = onDownload,
+                    enabled = hasData,
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, if (hasData) Color(0x28FFFFFF) else SubtleBorder),
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        containerColor = Color(0xFF0A0B0F),
+                        contentColor = TextPrimary,
+                        disabledContentColor = TextDim
+                    ),
+                    contentPadding = PaddingValues(vertical = 14.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .minimumInteractiveComponentSize()
+                        .testTag("export_txt_button")
+                ) {
+                    Icon(Icons.Outlined.Download, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = stringResource(R.string.btn_download),
+                        fontFamily = InterFontFamily,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 12.sp,
+                        letterSpacing = 0.8.sp
+                    )
+                }
+            }
+
+            // Discreet export format switcher pill
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    text = "OUTPUT FORMAT:",
+                    fontFamily = JetBrainsMonoFamily,
+                    fontSize = 10.sp,
+                    color = TextDim
+                )
+                Surface(
+                    shape = RoundedCornerShape(99.dp),
+                    color = Color(0xFF0B0C10),
+                    border = BorderStroke(1.dp, GoldBorder),
+                    modifier = Modifier
+                        .clickable(onClick = onToggleExportFormat)
+                        .testTag("export_format_toggle")
+                ) {
+                    Text(
+                        text = if (exportBase64) "BASE64 SUB" else "RAW URI LIST",
+                        fontFamily = JetBrainsMonoFamily,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 10.sp,
+                        color = GoldAccent,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
+                    )
+                }
+            }
+
+            Text(
+                text = uiState.resultHint,
+                fontSize = 11.sp,
+                lineHeight = 16.sp,
+                color = TextMuted,
+                textAlign = TextAlign.Center
+            )
+        }
+    }
+}
+
+@Composable
+private fun StageChip(
+    label: String,
+    progress: StageProgress,
+    modifier: Modifier = Modifier
+) {
+    val (border, fg, bg) = when (progress.state) {
+        StageState.IDLE -> Triple(SubtleBorder, TextMuted, Color(0xFF0B0C10))
+        StageState.ACTIVE -> Triple(GoldAccent, GoldAccent, GoldTint)
+        StageState.DONE -> Triple(StatusGood.copy(alpha = 0.45f), StatusGood, StatusGoodBg)
+    }
+    val countText = when {
+        progress.state == StageState.IDLE -> "—"
+        progress.state == StageState.DONE -> "${progress.done}"
+        progress.total > 0 -> "${progress.done}/${progress.total}"
+        else -> "run"
+    }
+
+    Column(
+        modifier = modifier
+            .clip(RoundedCornerShape(8.dp))
+            .background(bg)
+            .border(1.dp, border, RoundedCornerShape(8.dp))
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 8.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = label,
+                fontFamily = JetBrainsMonoFamily,
+                fontWeight = FontWeight.Bold,
+                fontSize = 9.sp,
+                color = fg,
+                maxLines = 1
+            )
+            Text(
+                text = countText,
+                fontFamily = JetBrainsMonoFamily,
+                fontWeight = FontWeight.ExtraBold,
+                fontSize = 9.sp,
+                color = fg,
+                maxLines = 1
+            )
+        }
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(2.dp)
+                .background(Color.Transparent)
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth(progress.percent)
+                    .height(2.dp)
+                    .background(if (progress.state == StageState.DONE) StatusGood else GoldAccent)
+            )
+        }
+    }
+}
+
+@Composable
+private fun TerminalLogRow(entry: TerminalLogEntry) {
+    val (badgeBg, badgeFg) = when (entry.level) {
+        LogLevel.INFO -> StatusInfoBg to StatusInfo
+        LogLevel.SCAN -> GoldTint to GoldAccent
+        LogLevel.OK -> StatusGoodBg to StatusGood
+        LogLevel.ERROR -> StatusBadBg to StatusBad
+    }
+
+    val styledMessage = remember(entry.message) {
+        buildAnnotatedString {
+            append(entry.message)
+            NUMBER_REGEX.findAll(entry.message).forEach { m ->
+                addStyle(
+                    SpanStyle(color = Color(0xFFE5C07B), fontWeight = FontWeight.Bold),
+                    m.range.first,
+                    m.range.last + 1
+                )
+            }
+            URL_REGEX.findAll(entry.message).forEach { m ->
+                addStyle(
+                    SpanStyle(color = Color(0xFF56B6C2)),
+                    m.range.first,
+                    m.range.last + 1
+                )
+            }
+        }
+    }
+
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.Top,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Text(
+            text = "[${entry.timestamp}]",
+            fontFamily = JetBrainsMonoFamily,
+            fontSize = 10.sp,
+            color = TextDim,
+            maxLines = 1,
+            modifier = Modifier.padding(top = 2.dp)
+        )
+        Box(
+            modifier = Modifier
+                .width(56.dp)
+                .clip(RoundedCornerShape(5.dp))
+                .background(badgeBg)
+                .border(1.dp, badgeFg.copy(alpha = 0.4f), RoundedCornerShape(5.dp))
+                .padding(vertical = 2.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(
+                text = entry.level.badge,
+                fontFamily = JetBrainsMonoFamily,
+                fontWeight = FontWeight.ExtraBold,
+                fontSize = 9.sp,
+                color = badgeFg,
+                maxLines = 1
+            )
+        }
+        Text(
+            text = styledMessage,
+            fontFamily = JetBrainsMonoFamily,
+            fontSize = 11.sp,
+            lineHeight = 16.sp,
+            color = Color(0xFFABB2BF),
+            modifier = Modifier.weight(1f)
+        )
+    }
+}
+
+@Composable
+private fun MiniStatBox(
+    label: String,
+    value: Int,
+    accent: Boolean,
+    modifier: Modifier = Modifier
+) {
+    Column(
+        modifier = modifier
+            .clip(RoundedCornerShape(10.dp))
+            .background(Color(0xFF0A0B0F))
+            .border(1.dp, if (accent) GoldBorder else SubtleBorder, RoundedCornerShape(10.dp))
+            .padding(vertical = 10.dp, horizontal = 8.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Text(
+            text = label,
+            fontFamily = JetBrainsMonoFamily,
+            fontSize = 10.sp,
+            letterSpacing = 0.6.sp,
+            color = TextMuted
+        )
+        Spacer(modifier = Modifier.height(3.dp))
+        Text(
+            text = value.toString(),
+            fontFamily = JetBrainsMonoFamily,
+            fontWeight = FontWeight.ExtraBold,
+            fontSize = 16.sp,
+            color = if (accent) GoldAccent else TextPrimary
+        )
+    }
+}
