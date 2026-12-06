@@ -41,7 +41,6 @@ jobs:
           GH_TOKEN: ${{ secrets.GH_PAT }}
           EXISTING_KEYSTORE_B64: ${{ secrets.KEYSTORE_BASE64 }}
           EXISTING_STORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
-          EXISTING_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
           EXISTING_KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
         run: |
           set -euo pipefail
@@ -49,24 +48,25 @@ jobs:
           if [ -n "${EXISTING_KEYSTORE_B64}" ]; then
             echo "${EXISTING_KEYSTORE_B64}" | base64 --decode > "$KS"
             STORE_PASS="${EXISTING_STORE_PASSWORD:-android}"
-            KEY_PASS="${EXISTING_KEY_PASSWORD:-$STORE_PASS}"
             ALIAS="${EXISTING_KEY_ALIAS:-hybridscanner}"
             echo "Using the persistent signing key stored in repository secrets."
           else
             STORE_PASS="$(openssl rand -hex 24)"
-            KEY_PASS="$(openssl rand -hex 24)"
             ALIAS="hybridscanner"
+            # PKCS12 (JDK default) stores the private key with the store
+            # password. Passing a different -keypass is silently ignored by
+            # keytool and produces a keystore Gradle cannot read.
             keytool -genkeypair -v \
               -keystore "$KS" \
               -alias "$ALIAS" \
               -keyalg RSA -keysize 2048 -validity 10000 \
-              -storepass "$STORE_PASS" -keypass "$KEY_PASS" \
+              -storepass "$STORE_PASS" -keypass "$STORE_PASS" \
               -dname "CN=SHEN Hybrid Scanner, O=SHEN, C=IR" >/dev/null
             if [ -n "${GH_TOKEN:-}" ]; then
               B64="$(base64 -w0 "$KS")"
               gh secret set KEYSTORE_BASE64 --repo "$GITHUB_REPOSITORY" --body "$B64"
               gh secret set KEYSTORE_PASSWORD --repo "$GITHUB_REPOSITORY" --body "$STORE_PASS"
-              gh secret set KEY_PASSWORD --repo "$GITHUB_REPOSITORY" --body "$KEY_PASS"
+              gh secret set KEY_PASSWORD --repo "$GITHUB_REPOSITORY" --body "$STORE_PASS"
               gh secret set KEY_ALIAS --repo "$GITHUB_REPOSITORY" --body "$ALIAS"
               echo "Created persistent signing secrets. Future releases reuse this key."
             else
@@ -74,10 +74,9 @@ jobs:
             fi
           fi
           echo "::add-mask::$STORE_PASS"
-          echo "::add-mask::$KEY_PASS"
           echo "RELEASE_STORE_FILE=$KS" >> "$GITHUB_ENV"
           echo "RELEASE_STORE_PASSWORD=$STORE_PASS" >> "$GITHUB_ENV"
-          echo "RELEASE_KEY_PASSWORD=$KEY_PASS" >> "$GITHUB_ENV"
+          echo "RELEASE_KEY_PASSWORD=$STORE_PASS" >> "$GITHUB_ENV"
           echo "RELEASE_KEY_ALIAS=$ALIAS" >> "$GITHUB_ENV"
 
       - name: Compute release version
