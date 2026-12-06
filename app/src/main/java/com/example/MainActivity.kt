@@ -11,8 +11,6 @@ import com.example.ui.ScannerViewModel
 import com.example.ui.theme.HybridScannerTheme
 
 class MainActivity : ComponentActivity() {
-    // Same ViewModelStoreOwner used by viewModel() inside MainScreen, so
-    // onStop() can flush the exact same instance the UI is using.
     private val viewModel: ScannerViewModel by lazy {
         ViewModelProvider(this)[ScannerViewModel::class.java]
     }
@@ -30,9 +28,13 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onPause() {
+        super.onPause()
+        viewModel.persistNow()
+    }
+
     override fun onStop() {
         super.onStop()
-        // commit() the whole snapshot before Android is allowed to kill us.
         viewModel.persistNow()
     }
 }

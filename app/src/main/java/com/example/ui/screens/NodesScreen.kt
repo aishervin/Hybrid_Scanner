@@ -53,6 +53,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -403,7 +404,7 @@ fun NodesScreen(
                 }
             }
         } else {
-            itemsIndexed(displayedNodes, key = { _, node -> node.signature }) { index, node ->
+            itemsIndexed(displayedNodes, key = { _, node -> node.signature }, contentType = { _, _ -> "node_card" }) { index, node ->
                 NodeItemCard(
                     node = node,
                     rank = index + 1,
@@ -445,14 +446,16 @@ private fun DashboardStatCard(
     modifier: Modifier = Modifier,
     live: Boolean = false
 ) {
-    val pulse by rememberInfiniteTransition(label = "cardPulse").animateFloat(
-        initialValue = 0.35f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(tween(700), RepeatMode.Reverse),
-        label = "cardPulseAlpha"
-    )
     val borderColor = when {
-        live -> GoldAccent.copy(alpha = pulse)
+        live -> {
+            val pulse by rememberInfiniteTransition(label = "cardPulse").animateFloat(
+                initialValue = 0.35f,
+                targetValue = 1f,
+                animationSpec = infiniteRepeatable(tween(700), RepeatMode.Reverse),
+                label = "cardPulseAlpha"
+            )
+            GoldAccent.copy(alpha = pulse)
+        }
         accent -> GoldAccent
         else -> GoldBorder
     }
@@ -509,6 +512,34 @@ private fun LatencyDistributionCard(nodes: List<ProxyNode>) {
         }
     ) {
         val peak = maxOf(1, buckets.maxOf { it.second })
+        val density = LocalDensity.current
+        val axisPaint = remember(density) {
+            Paint().apply {
+                color = android.graphics.Color.parseColor("#8B8E98")
+                textSize = with(density) { 9.sp.toPx() }
+                isAntiAlias = true
+                textAlign = Paint.Align.RIGHT
+            }
+        }
+        val labelPaint = remember(density) {
+            Paint().apply {
+                color = android.graphics.Color.parseColor("#8B8E98")
+                textSize = with(density) { 9.sp.toPx() }
+                isAntiAlias = true
+                textAlign = Paint.Align.CENTER
+            }
+        }
+        val valuePaint = remember(density) {
+            Paint().apply {
+                color = android.graphics.Color.parseColor("#E0E0E0")
+                textSize = with(density) { 10.sp.toPx() }
+                isAntiAlias = true
+                textAlign = Paint.Align.CENTER
+            }
+        }
+        val barBrush = remember {
+            Brush.verticalGradient(listOf(ChartEmerald, ChartTeal))
+        }
         Canvas(modifier = Modifier.fillMaxWidth().height(150.dp)) {
             val left = 26.dp.toPx()
             val right = 8.dp.toPx()
@@ -516,25 +547,6 @@ private fun LatencyDistributionCard(nodes: List<ProxyNode>) {
             val bottom = 26.dp.toPx()
             val plotW = (size.width - left - right).coerceAtLeast(10f)
             val plotH = (size.height - top - bottom).coerceAtLeast(10f)
-
-            val axisPaint = Paint().apply {
-                color = android.graphics.Color.parseColor("#8B8E98")
-                textSize = 9.sp.toPx()
-                isAntiAlias = true
-                textAlign = Paint.Align.RIGHT
-            }
-            val labelPaint = Paint().apply {
-                color = android.graphics.Color.parseColor("#8B8E98")
-                textSize = 9.sp.toPx()
-                isAntiAlias = true
-                textAlign = Paint.Align.CENTER
-            }
-            val valuePaint = Paint().apply {
-                color = android.graphics.Color.parseColor("#E0E0E0")
-                textSize = 10.sp.toPx()
-                isAntiAlias = true
-                textAlign = Paint.Align.CENTER
-            }
 
             for (i in 0..4) {
                 val y = top + plotH * i / 4f
@@ -555,7 +567,7 @@ private fun LatencyDistributionCard(nodes: List<ProxyNode>) {
                 val x = left + slot * idx + (slot - barW) / 2f
                 val y = top + plotH - h
                 drawRoundRect(
-                    brush = Brush.verticalGradient(listOf(ChartEmerald, ChartTeal)),
+                    brush = barBrush,
                     topLeft = Offset(x, y),
                     size = Size(barW, maxOf(h, 2f)),
                     cornerRadius = CornerRadius(4.dp.toPx(), 4.dp.toPx())

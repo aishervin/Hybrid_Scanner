@@ -1,7 +1,6 @@
 package com.example.ui.components
 
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -25,9 +24,12 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -55,32 +57,40 @@ import com.example.ui.theme.TextPrimary
 
 @Composable
 fun AnimatedGridBackground(modifier: Modifier = Modifier) {
-    Canvas(modifier = modifier.fillMaxSize().background(ObsidianBg)) {
-        // Subtle ambient top radial gold glow matching splitter.html
-        drawCircle(
-            brush = Brush.radialGradient(
-                colors = listOf(Color(0x1DC9A227), Color.Transparent),
-                center = Offset(size.width * 0.5f, size.height * 0.05f),
-                radius = size.maxDimension * 0.45f
-            ),
-            center = Offset(size.width * 0.5f, size.height * 0.05f),
-            radius = size.maxDimension * 0.45f
-        )
-
-        val step = 40.dp.toPx()
-        val lineColor = Color(0x09C9A227)
-
-        var x = 0f
-        while (x < size.width) {
-            drawLine(lineColor, Offset(x, 0f), Offset(x, size.height), strokeWidth = 1f)
-            x += step
-        }
-        var y = 0f
-        while (y < size.height) {
-            drawLine(lineColor, Offset(0f, y), Offset(size.width, y), strokeWidth = 1f)
-            y += step
-        }
-    }
+    Spacer(
+        modifier = modifier
+            .fillMaxSize()
+            .background(ObsidianBg)
+            .drawWithCache {
+                val center = Offset(size.width * 0.5f, size.height * 0.05f)
+                val radius = size.maxDimension * 0.45f
+                val radial = Brush.radialGradient(
+                    colors = listOf(Color(0x1DC9A227), Color.Transparent),
+                    center = center,
+                    radius = radius
+                )
+                val step = 40.dp.toPx()
+                val gridPath = Path().apply {
+                    var x = 0f
+                    while (x < size.width) {
+                        moveTo(x, 0f)
+                        lineTo(x, size.height)
+                        x += step
+                    }
+                    var y = 0f
+                    while (y < size.height) {
+                        moveTo(0f, y)
+                        lineTo(size.width, y)
+                        y += step
+                    }
+                }
+                val lineColor = Color(0x09C9A227)
+                onDrawBehind {
+                    drawCircle(brush = radial, center = center, radius = radius)
+                    drawPath(path = gridPath, color = lineColor, style = Stroke(width = 1f))
+                }
+            }
+    )
 }
 
 @Composable
@@ -165,7 +175,6 @@ fun StatusPill(status: ScanPhaseStatus, modifier: Modifier = Modifier) {
         ScanPhaseStatus.ERROR -> Triple(StatusBadBg, StatusBad.copy(alpha = 0.45f), StatusBad)
         ScanPhaseStatus.INTERRUPTED -> Triple(StatusWarnBg, StatusWarn.copy(alpha = 0.45f), StatusWarn)
     }
-
     Row(
         modifier = modifier
             .clip(RoundedCornerShape(99.dp))
@@ -200,7 +209,6 @@ fun EngineBadge(xrayReady: Boolean, version: String, modifier: Modifier = Modifi
     } else {
         "ENGINE: CHECKING"
     }
-
     Row(
         modifier = modifier
             .clip(RoundedCornerShape(99.dp))

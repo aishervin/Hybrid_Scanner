@@ -20,7 +20,9 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -56,6 +58,8 @@ import com.example.ui.theme.GoldBright
 import com.example.ui.theme.GoldTint
 import com.example.ui.theme.JetBrainsMonoFamily
 import com.example.ui.theme.ObsidianBg
+import com.example.ui.theme.StatusBad
+import com.example.ui.theme.StatusBadBg
 import com.example.ui.theme.StatusInfo
 import com.example.ui.theme.StatusInfoBg
 import com.example.ui.theme.SubtleBorder
@@ -74,10 +78,12 @@ fun SettingsScreen(
     onUpdateConfig: (ScanConfig) -> Unit,
     onToggleAutoRunHybrid: (Boolean) -> Unit,
     onResetDefaults: () -> Unit,
+    onFullReset: () -> Unit,
     scrollState: ScrollState,
     modifier: Modifier = Modifier
 ) {
     val activePreset = remember(config) { config.detectPreset() }
+    var pendingResetType by remember { mutableStateOf<String?>(null) }
 
     Column(
         modifier = modifier
@@ -413,7 +419,7 @@ fun SettingsScreen(
                 )
                 Spacer(modifier = Modifier.height(4.dp))
                 OutlinedButton(
-                    onClick = onResetDefaults,
+                    onClick = { pendingResetType = "tuning" },
                     shape = RoundedCornerShape(14.dp),
                     border = BorderStroke(1.dp, SubtleBorder),
                     colors = ButtonDefaults.outlinedButtonColors(
@@ -432,8 +438,69 @@ fun SettingsScreen(
                         fontSize = 12.sp
                     )
                 }
+                OutlinedButton(
+                    onClick = { pendingResetType = "full" },
+                    shape = RoundedCornerShape(14.dp),
+                    border = BorderStroke(1.dp, StatusBad.copy(alpha = 0.45f)),
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        containerColor = StatusBadBg,
+                        contentColor = StatusBad
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .minimumInteractiveComponentSize()
+                        .testTag("full_factory_reset_button")
+                ) {
+                    Text(
+                        text = "FULL RESET (SESSION + SETTINGS)",
+                        fontFamily = JetBrainsMonoFamily,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 12.sp
+                    )
+                }
             }
         }
+    }
+
+    if (pendingResetType != null) {
+        val isFull = pendingResetType == "full"
+        AlertDialog(
+            onDismissRequest = { pendingResetType = null },
+            containerColor = SurfaceInput,
+            titleContentColor = TextPrimary,
+            textContentColor = TextMuted,
+            title = {
+                Text(
+                    text = if (isFull) "Full Factory Reset?" else "Reset Tuning Defaults?",
+                    fontFamily = JetBrainsMonoFamily,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 15.sp
+                )
+            },
+            text = {
+                Text(
+                    text = if (isFull) {
+                        "This clears all scanned nodes, logs, saved checkpoints, and restores default settings."
+                    } else {
+                        "Restores timeouts, thresholds, and concurrency to Hybrid defaults while keeping your scanned nodes."
+                    },
+                    fontSize = 13.sp
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    if (isFull) onFullReset() else onResetDefaults()
+                    pendingResetType = null
+                }) {
+                    Text("CONFIRM", fontFamily = JetBrainsMonoFamily, fontWeight = FontWeight.Bold, color = if (isFull) StatusBad else GoldAccent)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingResetType = null }) {
+                    Text("CANCEL", fontFamily = JetBrainsMonoFamily, color = TextMuted)
+                }
+            }
+        )
     }
 }
 

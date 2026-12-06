@@ -73,84 +73,121 @@ class ScanPipeline(
         if (rawNodes.isEmpty()) {
             throw IllegalStateException("No valid nodes found in the provided input(s)")
         }
-        return runNodes(rawNodes)
+        return runNodes(rawNodes, resumeExisting = false)
     }
 
-    suspend fun runNodes(rawNodes: List<ProxyNode>): List<ProxyNode> = coroutineScope {
+    suspend fun runNodes(
+        rawNodes: List<ProxyNode>,
+        resumeExisting: Boolean = false
+    ): List<ProxyNode> = coroutineScope {
         if (rawNodes.isEmpty()) {
             throw IllegalStateException("No valid nodes available to scan")
         }
 
         val deduped = NodeDeduplicator.dedupe(rawNodes)
         val nodeMap = LinkedHashMap<String, ProxyNode>(deduped.unique.size)
-        for (n in deduped.unique) {
-            nodeMap[n.signature] = n.copy(
-                status = NodeStatus.PENDING,
-                tcpOk = false,
-                tcpMs = null,
-                latencyMs = null,
-                jitterMs = null,
-                downloadKbps = null,
-                uploadKbps = null,
-                downloadBytes = 0L,
-                uploadBytes = 0L,
-                note = ""
-            )
+
+        if (resumeExisting) {
+            for (n in deduped.unique) {
+                nodeMap[n.signature] = n
+            }
+        } else {
+            for (n in deduped.unique) {
+                nodeMap[n.signature] = n.copy(
+                    status = NodeStatus.PENDING,
+                    tcpOk = false,
+                    tcpMs = null,
+                    latencyMs = null,
+                    jitterMs = null,
+                    downloadKbps = null,
+                    uploadKbps = null,
+                    downloadBytes = 0L,
+                    uploadBytes = 0L,
+                    note = ""
+                )
+            }
         }
 
         val baseStats = ScanStats(
             total = rawNodes.size,
             unique = nodeMap.size,
             duplicates = deduped.duplicatesRemoved,
-            remaining = nodeMap.size
+            remaining = nodeMap.values.count { it.status == NodeStatus.PENDING || it.status == NodeStatus.ALIVE }
         )
-        callbacks.onNodesUpdated(nodeMap.values.toList(), baseStats)
-        callbacks.onLog(
-            "Prepared ${rawNodes.size} nodes → ${nodeMap.size} unique (${deduped.duplicatesRemoved} duplicates removed)",
-            LogLevel.OK
-        )
+
+        callbacks.onNodesUpdated(nodeMap.values.toList(), computeStats(nodeMap.values, baseStats))
+
+        val needTcpList = nodeMap.values.filter { it.status == NodeStatus.PENDING && !it.tcpOk }
+        val alreadyTestedCount = nodeMap.size - needTcpList.size
+
+        if (resumeExisting && alreadyTestedCount > 0) {
+            callbacks.onLog(
+                "Resuming checkpoint: $alreadyTestedCount node(s) preserved, ${needTcpList.size} need TCP check.",
+                LogLevel.SCAN
+            )
+        } else {
+            callbacks.onLog(
+                "Prepared ${rawNodes.size} nodes → ${nodeMap.size} unique (${deduped.duplicatesRemoved} duplicates removed)",
+                LogLevel.OK
+            )
+        }
 
         currentCoroutineContext().ensureActive()
 
         // ------------------------------------------------------------------
         // Stage 1: Fast Parallel TCP Handshake Filter
+        // Note: Passing TCP keeps status = PENDING (with tcpOk = true) so
+        // PING OK strictly measures real Xray HTTP latency in Stage 2.
         // ------------------------------------------------------------------
-        val uniqueList = nodeMap.values.toList()
-        callbacks.onStageStart(PipelineStage.TCP, uniqueList.size)
-        callbacks.onLog("Stage 1/3: TCP handshake on ${uniqueList.size} nodes (concurrency ${config.maxConcurrency})", LogLevel.SCAN)
+        val totalTcpUniverse = nodeMap.size
+        if (needTcpList.isNotEmpty()) {
+            callbacks.onStageStart(PipelineStage.TCP, totalTcpUniverse)
+            callbacks.onLog(
+                "Stage 1/3: TCP handshake on ${needTcpList.size} nodes (concurrency ${config.maxConcurrency})",
+                LogLevel.SCAN
+            )
 
-        val tcpSem = Semaphore(config.maxConcurrency.coerceIn(1, 256))
-        val tcpDone = AtomicInteger(0)
-        val tcpAliveCount = AtomicInteger(0)
-        val tcpTimeoutMs = (config.tcpTimeoutSec * 1000).toInt().coerceIn(400, 20000)
+            val tcpSem = Semaphore(config.maxConcurrency.coerceIn(1, 256))
+            val tcpDone = AtomicInteger(alreadyTestedCount)
+            val tcpTimeoutMs = (config.tcpTimeoutSec * 1000).toInt().coerceIn(400, 20000)
 
-        val tcpResults = uniqueList.map { node ->
-            async(Dispatchers.IO) {
-                tcpSem.withPermit {
-                    currentCoroutineContext().ensureActive()
-                    val updated = probeTcp(node, tcpTimeoutMs)
-                    if (updated.tcpOk) tcpAliveCount.incrementAndGet()
-                    logTcp(updated)
-                    val done = tcpDone.incrementAndGet()
-                    callbacks.onStageProgress(PipelineStage.TCP, done, uniqueList.size)
-                    synchronized(nodeMap) {
-                        nodeMap[updated.signature] = updated
+            needTcpList.map { node ->
+                async(Dispatchers.IO) {
+                    tcpSem.withPermit {
+                        currentCoroutineContext().ensureActive()
+                        val updated = probeTcp(node, tcpTimeoutMs)
+                        logTcp(updated)
+                        val done = tcpDone.incrementAndGet()
+                        callbacks.onStageProgress(PipelineStage.TCP, done, totalTcpUniverse)
+                        synchronized(nodeMap) {
+                            nodeMap[updated.signature] = updated
+                        }
+                        maybeEmitLiveUpdate(nodeMap, baseStats, force = done == totalTcpUniverse)
+                        updated
                     }
-                    maybeEmitLiveUpdate(nodeMap, baseStats, force = done == uniqueList.size)
-                    updated
                 }
-            }
-        }.awaitAll()
+            }.awaitAll()
+        } else {
+            callbacks.onStageStart(PipelineStage.TCP, totalTcpUniverse)
+        }
 
-        val tcpAlive = tcpResults.filter { it.tcpOk }
+        val tcpAliveCountAll = nodeMap.values.count { it.tcpOk }
         val afterTcpStats = computeStats(nodeMap.values, baseStats)
         callbacks.onNodesUpdated(nodeMap.values.toList(), afterTcpStats)
-        callbacks.onStageDone(PipelineStage.TCP, tcpAlive.size, uniqueList.size)
+        callbacks.onStageDone(PipelineStage.TCP, tcpAliveCountAll, totalTcpUniverse)
         callbacks.onLog(
-            "Stage 1 complete: ${tcpAlive.size}/${uniqueList.size} ports reachable",
-            if (tcpAlive.isNotEmpty()) LogLevel.OK else LogLevel.INFO
+            "Stage 1 complete: $tcpAliveCountAll/$totalTcpUniverse ports reachable",
+            if (tcpAliveCountAll > 0) LogLevel.OK else LogLevel.INFO
         )
-        if (tcpAlive.isEmpty()) {
+
+        val needLatencyOrPayload = nodeMap.values.filter {
+            (it.status == NodeStatus.PENDING && it.tcpOk) || it.status == NodeStatus.ALIVE
+        }
+        if (needLatencyOrPayload.isEmpty()) {
+            val lowLatAll = nodeMap.values.count { it.status == NodeStatus.ALIVE || it.status == NodeStatus.VERIFIED }
+            val verAll = nodeMap.values.count { it.status == NodeStatus.VERIFIED }
+            callbacks.onStageDone(PipelineStage.LATENCY, lowLatAll, maxOf(tcpAliveCountAll, lowLatAll))
+            callbacks.onStageDone(PipelineStage.PAYLOAD, verAll, maxOf(lowLatAll, verAll))
             return@coroutineScope nodeMap.values.toList()
         }
 
@@ -166,12 +203,11 @@ class ScanPipeline(
         val ver = engine.detectVersion()
         callbacks.onLog("Xray-core ready${if (ver.isNotBlank()) " ($ver)" else ""}", LogLevel.OK)
 
-        val supportedTcpAlive = mutableListOf<ProxyNode>()
+        val supportedCandidates = mutableListOf<ProxyNode>()
         var unsupportedCount = 0
         var invalidCount = 0
-
         synchronized(nodeMap) {
-            for (n in tcpAlive) {
+            for (n in needLatencyOrPayload) {
                 if (n.protocol !in ProxyNode.XRAY_SUPPORTED_PROTOCOLS) {
                     unsupportedCount++
                     nodeMap[n.signature] = n.copy(
@@ -189,48 +225,60 @@ class ScanPipeline(
                     )
                     continue
                 }
-                supportedTcpAlive.add(n)
+                supportedCandidates.add(n)
             }
         }
-
         if (unsupportedCount > 0) {
             callbacks.onLog("$unsupportedCount non-Xray protocol node(s) skipped (e.g. hysteria)", LogLevel.INFO)
         }
         if (invalidCount > 0) {
             callbacks.onLog("$invalidCount malformed config(s) filtered pre-Xray", LogLevel.INFO)
         }
-
         maybeEmitLiveUpdate(nodeMap, baseStats, force = true)
-
-        if (supportedTcpAlive.isEmpty()) {
+        if (supportedCandidates.isEmpty()) {
+            val lowLatAll = nodeMap.values.count { it.status == NodeStatus.ALIVE || it.status == NodeStatus.VERIFIED }
+            val verAll = nodeMap.values.count { it.status == NodeStatus.VERIFIED }
+            callbacks.onStageDone(PipelineStage.LATENCY, lowLatAll, maxOf(tcpAliveCountAll, lowLatAll))
+            callbacks.onStageDone(PipelineStage.PAYLOAD, verAll, maxOf(lowLatAll, verAll))
             return@coroutineScope nodeMap.values.toList()
         }
 
         // ------------------------------------------------------------------
         // Stage 2 + 3: Pipelined Xray Proxy Ping -> Real Payload Verification
-        // Larger batches (64) + per-node immediate handoff eliminate waiting.
+        // Already-ALIVE nodes resume directly at Stage 3 Payload.
         // ------------------------------------------------------------------
-        callbacks.onStageStart(PipelineStage.LATENCY, supportedTcpAlive.size)
-        callbacks.onStageStart(PipelineStage.PAYLOAD, supportedTcpAlive.size)
+        val needLatencyCount = supportedCandidates.count { it.status == NodeStatus.PENDING }
+        val preAliveCount = supportedCandidates.count { it.status == NodeStatus.ALIVE }
+        val totalLatencyUniverse = maxOf(needLatencyCount, 1)
+
+        if (needLatencyCount > 0) {
+            callbacks.onStageStart(PipelineStage.LATENCY, needLatencyCount)
+        } else {
+            callbacks.onStageDone(PipelineStage.LATENCY, preAliveCount, maxOf(preAliveCount, 1))
+        }
+        if (preAliveCount > 0) {
+            callbacks.onStageStart(PipelineStage.PAYLOAD, preAliveCount)
+        }
+
         callbacks.onLog(
-            "Stage 2+3/3: pipelined Xray Ping + Payload test on ${supportedTcpAlive.size} nodes (batches of 64)",
+            "Stage 2+3/3: pipelined Xray Ping + Payload test on ${supportedCandidates.size} nodes (batches of 64)",
             LogLevel.SCAN
         )
 
         val latencyDone = AtomicInteger(0)
         val fastCount = AtomicInteger(0)
+        val payloadQueued = AtomicInteger(preAliveCount)
         val payloadDone = AtomicInteger(0)
         val verifiedCount = AtomicInteger(0)
 
         val batchSize = 64
-        val batches = supportedTcpAlive.chunked(batchSize)
+        val batches = supportedCandidates.chunked(batchSize)
         val latSem = Semaphore(minOf(config.maxConcurrency, 64).coerceAtLeast(4))
         val loadSem = Semaphore(minOf(config.maxConcurrency, 32).coerceAtLeast(4))
 
         for ((batchIndex, batch) in batches.withIndex()) {
             currentCoroutineContext().ensureActive()
             val proxyPorts = startBatchSafely(batch, nodeMap)
-
             try {
                 val batchFast = AtomicInteger(0)
                 val batchVerified = AtomicInteger(0)
@@ -245,35 +293,54 @@ class ScanPipeline(
                                 note = "invalid config — rejected by Xray"
                             )
                             synchronized(nodeMap) { nodeMap[rejected.signature] = rejected }
+                            if (node.status == NodeStatus.PENDING && needLatencyCount > 0) {
+                                val doneLat = latencyDone.incrementAndGet()
+                                callbacks.onStageProgress(PipelineStage.LATENCY, doneLat, totalLatencyUniverse)
+                            }
+                            maybeEmitLiveUpdate(nodeMap, baseStats, force = false)
+                            return@async
+                        }
+
+                        val readyForPayload: ProxyNode = if (node.status == NodeStatus.ALIVE) {
+                            // Resumed node already passed Xray Ping previously
+                            batchFast.incrementAndGet()
+                            node
+                        } else {
+                            // Stage 2: Proxy Ping
+                            val latNode = latSem.withPermit {
+                                currentCoroutineContext().ensureActive()
+                                measureLatency(node, port)
+                            }
+                            logLatency(latNode)
+                            synchronized(nodeMap) { nodeMap[latNode.signature] = latNode }
                             val doneLat = latencyDone.incrementAndGet()
-                            callbacks.onStageProgress(PipelineStage.LATENCY, doneLat, supportedTcpAlive.size)
+                            if (needLatencyCount > 0) {
+                                callbacks.onStageProgress(PipelineStage.LATENCY, doneLat, totalLatencyUniverse)
+                            }
+                            if (latNode.status != NodeStatus.ALIVE) {
+                                maybeEmitLiveUpdate(nodeMap, baseStats, force = false)
+                                return@async
+                            }
+                            fastCount.incrementAndGet()
+                            batchFast.incrementAndGet()
+                            val totalQueued = payloadQueued.incrementAndGet()
+                            if (totalQueued == 1) {
+                                callbacks.onStageStart(PipelineStage.PAYLOAD, 1)
+                            } else {
+                                callbacks.onStageProgress(
+                                    PipelineStage.PAYLOAD,
+                                    payloadDone.get(),
+                                    totalQueued
+                                )
+                            }
                             maybeEmitLiveUpdate(nodeMap, baseStats, force = false)
-                            return@async
+                            latNode
                         }
 
-                        // Stage 2: Proxy Ping
-                        val latNode = latSem.withPermit {
-                            currentCoroutineContext().ensureActive()
-                            measureLatency(node, port)
-                        }
-                        logLatency(latNode)
-                        synchronized(nodeMap) { nodeMap[latNode.signature] = latNode }
-                        val doneLat = latencyDone.incrementAndGet()
-                        callbacks.onStageProgress(PipelineStage.LATENCY, doneLat, supportedTcpAlive.size)
-
-                        if (latNode.status != NodeStatus.ALIVE) {
-                            maybeEmitLiveUpdate(nodeMap, baseStats, force = false)
-                            return@async
-                        }
-
-                        val queuedForPayload = fastCount.incrementAndGet()
-                        batchFast.incrementAndGet()
-                        maybeEmitLiveUpdate(nodeMap, baseStats, force = false)
-
-                        // Stage 3: Immediately start Payload verification on the same open port
+                        // Stage 3: Real Download + Upload Payload Verification
                         val loadNode = loadSem.withPermit {
                             currentCoroutineContext().ensureActive()
-                            measureThroughput(latNode, port)
+                            measureThroughput(readyForPayload, port)
                         }
                         logPayload(loadNode)
                         synchronized(nodeMap) { nodeMap[loadNode.signature] = loadNode }
@@ -282,11 +349,8 @@ class ScanPipeline(
                             batchVerified.incrementAndGet()
                         }
                         val doneLoad = payloadDone.incrementAndGet()
-                        callbacks.onStageProgress(
-                            PipelineStage.PAYLOAD,
-                            doneLoad,
-                            maxOf(queuedForPayload, doneLoad, 1)
-                        )
+                        val totalPayload = maxOf(payloadQueued.get(), doneLoad)
+                        callbacks.onStageProgress(PipelineStage.PAYLOAD, doneLoad, totalPayload)
                         maybeEmitLiveUpdate(nodeMap, baseStats, force = false)
                     }
                 }.awaitAll()
@@ -306,18 +370,24 @@ class ScanPipeline(
         callbacks.onNodesUpdated(finalList, finalStats)
 
         val totalFast = fastCount.get()
-        val totalVerified = verifiedCount.get()
-        callbacks.onStageDone(PipelineStage.LATENCY, totalFast, supportedTcpAlive.size)
-        callbacks.onLog(
-            "Stage 2 complete: $totalFast/${supportedTcpAlive.size} nodes under ${config.latencyLimitMs.toInt()}ms",
-            if (totalFast > 0) LogLevel.OK else LogLevel.INFO
-        )
-        callbacks.onStageDone(PipelineStage.PAYLOAD, totalVerified, maxOf(totalFast, 0))
-        callbacks.onLog(
-            "Stage 3 complete: $totalVerified nodes operationally verified",
-            if (totalVerified > 0) LogLevel.OK else LogLevel.ERROR
-        )
+        val totalVerifiedAll = finalList.count { it.status == NodeStatus.VERIFIED }
+        val totalPayloadRan = payloadQueued.get()
 
+        val totalLowLatencyAll = finalList.count { it.status == NodeStatus.ALIVE || it.status == NodeStatus.VERIFIED }
+        callbacks.onStageDone(
+            PipelineStage.LATENCY,
+            totalLowLatencyAll,
+            maxOf(needLatencyCount + preAliveCount, totalLowLatencyAll)
+        )
+        callbacks.onLog(
+            "Stage 2 complete: $totalFast/${maxOf(needLatencyCount, 0)} new nodes under ${config.latencyLimitMs.toInt()}ms",
+            if (totalFast > 0 || totalLowLatencyAll > 0) LogLevel.OK else LogLevel.INFO
+        )
+        callbacks.onStageDone(PipelineStage.PAYLOAD, totalVerifiedAll, maxOf(totalPayloadRan, totalVerifiedAll))
+        callbacks.onLog(
+            "Stage 3 complete: $totalVerifiedAll total nodes operationally verified",
+            if (totalVerifiedAll > 0) LogLevel.OK else LogLevel.ERROR
+        )
         finalList
     }
 
@@ -347,10 +417,9 @@ class ScanPipeline(
     ) {
         val now = System.currentTimeMillis()
         val prev = lastLiveEmitMs.get()
-        if (!force && now - prev < 200L) return
+        if (!force && now - prev < 350L) return
         if (!force && !lastLiveEmitMs.compareAndSet(prev, now)) return
         if (force) lastLiveEmitMs.set(now)
-
         val snapshot = synchronized(nodeMap) { nodeMap.values.toList() }
         val stats = computeStats(snapshot, baseStats)
         callbacks.onNodesUpdated(snapshot, stats)
@@ -367,7 +436,6 @@ class ScanPipeline(
         } catch (_: Throwable) {
             // Fall through to bisection only if pre-validation missed an edge case.
         }
-
         if (batch.size <= 1) {
             batch.firstOrNull()?.let {
                 synchronized(nodeMap) {
@@ -379,7 +447,6 @@ class ScanPipeline(
             }
             return emptyMap()
         }
-
         callbacks.onLog("Isolating rejected config(s) in batch of ${batch.size}…", LogLevel.INFO)
         val good = mutableListOf<ProxyNode>()
 
@@ -409,7 +476,6 @@ class ScanPipeline(
                 }
                 return
             }
-
             val okAll = try {
                 val ports = engine.startBatch(nodes)
                 engine.stop()
@@ -438,8 +504,6 @@ class ScanPipeline(
             emptyMap()
         }
     }
-
-    // --- live, line-by-line monitor output ----------------------------------
 
     private fun logTcp(node: ProxyNode) {
         if (node.tcpOk) {
@@ -479,8 +543,7 @@ class ScanPipeline(
         }
     }
 
-    // --- network probes -----------------------------------------------------
-
+    // Keep status = PENDING on TCP success; Stage 2 Xray Ping promotes to ALIVE.
     private fun probeTcp(node: ProxyNode, timeoutMs: Int): ProxyNode {
         val started = System.nanoTime()
         return try {
@@ -492,7 +555,7 @@ class ScanPipeline(
             node.copy(
                 tcpOk = true,
                 tcpMs = ms,
-                status = NodeStatus.ALIVE
+                status = NodeStatus.PENDING
             )
         } catch (e: CancellationException) {
             throw e
@@ -532,7 +595,6 @@ class ScanPipeline(
     }
 
     private fun measureLatency(node: ProxyNode, port: Int): ProxyNode {
-        // Tight ping timeout: never wait 10-16 seconds per dead proxy.
         val configuredMs = (config.httpTimeoutSec * 1000).toLong()
         val pingTimeoutMs = minOf(
             configuredMs,
@@ -568,7 +630,6 @@ class ScanPipeline(
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Throwable) {
-                // Dead/blocked proxy: fail fast instead of retrying another URL for 5 more seconds.
                 if (s == 0) break
             }
         }

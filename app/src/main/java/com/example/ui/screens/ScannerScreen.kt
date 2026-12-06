@@ -47,7 +47,9 @@ import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.RestartAlt
 import androidx.compose.material.icons.outlined.Shield
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.VerifiedUser
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
@@ -60,16 +62,22 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
@@ -135,6 +143,7 @@ fun ScannerScreen(
     onToggleExportFormat: () -> Unit,
     onStartExtraction: () -> Unit,
     onStartHybridScan: () -> Unit,
+    onResumeScan: () -> Unit,
     onCancelOperation: () -> Unit,
     onResetSession: () -> Unit,
     onClearTerminal: () -> Unit,
@@ -281,6 +290,7 @@ fun ScannerScreen(
                         isTablet = true,
                         onToggleExportFormat = onToggleExportFormat,
                         onStartHybridScan = onStartHybridScan,
+                        onResumeScan = onResumeScan,
                         onCancelOperation = onCancelOperation,
                         onClearTerminal = onClearTerminal,
                         onSetResultMode = onSetResultMode,
@@ -313,6 +323,7 @@ fun ScannerScreen(
                         isTablet = false,
                         onToggleExportFormat = onToggleExportFormat,
                         onStartHybridScan = onStartHybridScan,
+                        onResumeScan = onResumeScan,
                         onCancelOperation = onCancelOperation,
                         onClearTerminal = onClearTerminal,
                         onSetResultMode = onSetResultMode,
@@ -382,6 +393,7 @@ private fun ConfigPanel(
     onResetSession: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    var showResetDialog by remember { mutableStateOf(false) }
     val fieldColors = OutlinedTextFieldDefaults.colors(
         focusedContainerColor = Color(0xFF07080C),
         unfocusedContainerColor = Color(0xFF07080C),
@@ -400,7 +412,7 @@ private fun ConfigPanel(
                 color = Color(0xFF090A0E),
                 border = BorderStroke(1.dp, StatusBad.copy(alpha = 0.4f)),
                 modifier = Modifier
-                    .clickable(onClick = onResetSession)
+                    .clickable { showResetDialog = true }
                     .testTag("reset_session_button")
             ) {
                 Row(
@@ -605,6 +617,42 @@ private fun ConfigPanel(
             }
         }
     }
+
+    if (showResetDialog) {
+        AlertDialog(
+            onDismissRequest = { showResetDialog = false },
+            containerColor = SurfaceInput,
+            titleContentColor = TextPrimary,
+            textContentColor = TextMuted,
+            title = {
+                Text(
+                    text = "Reset Scan Session?",
+                    fontFamily = JetBrainsMonoFamily,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 15.sp
+                )
+            },
+            text = {
+                Text(
+                    text = "Clears extracted/verified configs, node list, and saved checkpoint while keeping your tuning settings.",
+                    fontSize = 13.sp
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    showResetDialog = false
+                    onResetSession()
+                }) {
+                    Text("RESET SESSION", fontFamily = JetBrainsMonoFamily, fontWeight = FontWeight.Bold, color = StatusBad)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showResetDialog = false }) {
+                    Text("CANCEL", fontFamily = JetBrainsMonoFamily, color = TextMuted)
+                }
+            }
+        )
+    }
 }
 
 @Composable
@@ -776,6 +824,7 @@ private fun MonitorAndResultsPanel(
     isTablet: Boolean,
     onToggleExportFormat: () -> Unit,
     onStartHybridScan: () -> Unit,
+    onResumeScan: () -> Unit,
     onCancelOperation: () -> Unit,
     onClearTerminal: () -> Unit,
     onSetResultMode: (ResultMode) -> Unit,
@@ -910,6 +959,11 @@ private fun MonitorAndResultsPanel(
                 )
             }
 
+            val animatedOverall by animateFloatAsState(
+                targetValue = uiState.overallProgress.coerceIn(0f, 1f),
+                animationSpec = tween(durationMillis = 220),
+                label = "overallProgressScale"
+            )
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -918,8 +972,12 @@ private fun MonitorAndResultsPanel(
             ) {
                 Box(
                     modifier = Modifier
-                        .fillMaxWidth(uiState.overallProgress.coerceIn(0f, 1f))
+                        .fillMaxWidth()
                         .height(2.dp)
+                        .graphicsLayer {
+                            scaleX = animatedOverall
+                            transformOrigin = TransformOrigin(0f, 0.5f)
+                        }
                         .background(Brush.horizontalGradient(listOf(GoldBright, GoldAccent)))
                 )
             }
@@ -1053,6 +1111,38 @@ private fun MonitorAndResultsPanel(
                     color = Color(0xFFE0B446),
                     textAlign = TextAlign.Center
                 )
+            }
+
+            AnimatedVisibility(visible = uiState.canResumeInterrupted) {
+                Button(
+                    onClick = onResumeScan,
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.3.dp, StatusGood),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = StatusGoodBg,
+                        contentColor = StatusGood
+                    ),
+                    contentPadding = PaddingValues(vertical = 13.dp, horizontal = 16.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .minimumInteractiveComponentSize()
+                        .testTag("resume_scan_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.PlayArrow,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = "RESUME CHECKPOINT (${uiState.resumableRemainingCount} LEFT)",
+                        fontFamily = InterFontFamily,
+                        fontWeight = FontWeight.ExtraBold,
+                        fontSize = 12.sp,
+                        letterSpacing = 0.8.sp,
+                        textAlign = TextAlign.Center
+                    )
+                }
             }
 
             val canRunHybrid = (uiState.extractedUris.isNotEmpty() || uiState.rawInput.isNotBlank()) && !uiState.isBusy
@@ -1242,13 +1332,17 @@ private fun StageChip(
         StageState.ACTIVE -> Triple(GoldAccent, GoldAccent, GoldTint)
         StageState.DONE -> Triple(StatusGood.copy(alpha = 0.45f), StatusGood, StatusGoodBg)
     }
-    val pulse by rememberInfiniteTransition(label = "stagePulse").animateFloat(
-        initialValue = 0.25f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(tween(650), RepeatMode.Reverse),
-        label = "stagePulseAlpha"
-    )
-    val borderColor = if (progress.state == StageState.ACTIVE) GoldAccent.copy(alpha = pulse) else border
+    val borderColor = if (progress.state == StageState.ACTIVE) {
+        val pulse by rememberInfiniteTransition(label = "stagePulse").animateFloat(
+            initialValue = 0.25f,
+            targetValue = 1f,
+            animationSpec = infiniteRepeatable(tween(650), RepeatMode.Reverse),
+            label = "stagePulseAlpha"
+        )
+        GoldAccent.copy(alpha = pulse)
+    } else {
+        border
+    }
     val borderWidth = if (progress.state == StageState.ACTIVE) 1.5.dp else 1.dp
 
     val countText = when {
@@ -1288,6 +1382,11 @@ private fun StageChip(
                 maxLines = 1
             )
         }
+        val stagePct by animateFloatAsState(
+            targetValue = progress.percent.coerceIn(0f, 1f),
+            animationSpec = tween(durationMillis = 180),
+            label = "stagePct"
+        )
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -1296,8 +1395,12 @@ private fun StageChip(
         ) {
             Box(
                 modifier = Modifier
-                    .fillMaxWidth(progress.percent)
+                    .fillMaxWidth()
                     .height(2.dp)
+                    .graphicsLayer {
+                        scaleX = stagePct
+                        transformOrigin = TransformOrigin(0f, 0.5f)
+                    }
                     .background(fg)
             )
         }
@@ -1350,21 +1453,23 @@ private fun TerminalLogRow(entry: TerminalLogEntry) {
         LogLevel.ERROR -> Triple(StatusBadBg, StatusBad, Color(0xFFFCA5A5))
     }
 
-    val styledMessage = buildAnnotatedString {
-        append(entry.message)
-        NUMBER_REGEX.findAll(entry.message).forEach { m ->
-            addStyle(
-                SpanStyle(color = GoldBright, fontWeight = FontWeight.Bold),
-                m.range.first,
-                m.range.last + 1
-            )
-        }
-        URL_REGEX.findAll(entry.message).forEach { m ->
-            addStyle(
-                SpanStyle(color = StatusInfo),
-                m.range.first,
-                m.range.last + 1
-            )
+    val styledMessage = remember(entry.id, entry.message) {
+        buildAnnotatedString {
+            append(entry.message)
+            NUMBER_REGEX.findAll(entry.message).forEach { m ->
+                addStyle(
+                    SpanStyle(color = GoldBright, fontWeight = FontWeight.Bold),
+                    m.range.first,
+                    m.range.last + 1
+                )
+            }
+            URL_REGEX.findAll(entry.message).forEach { m ->
+                addStyle(
+                    SpanStyle(color = StatusInfo),
+                    m.range.first,
+                    m.range.last + 1
+                )
+            }
         }
     }
 

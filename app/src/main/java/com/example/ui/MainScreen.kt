@@ -238,6 +238,7 @@ fun MainScreen(viewModel: ScannerViewModel = viewModel()) {
                                     onToggleExportFormat = viewModel::toggleExportFormat,
                                     onStartExtraction = viewModel::startExtraction,
                                     onStartHybridScan = viewModel::startHybridScan,
+                                    onResumeScan = viewModel::resumeInterruptedScan,
                                     onCancelOperation = viewModel::cancelOperation,
                                     onResetSession = viewModel::resetSession,
                                     onClearTerminal = viewModel::clearTerminal,
@@ -266,6 +267,7 @@ fun MainScreen(viewModel: ScannerViewModel = viewModel()) {
                                     onUpdateConfig = viewModel::updateScanConfig,
                                     onToggleAutoRunHybrid = viewModel::toggleAutoRunHybrid,
                                     onResetDefaults = viewModel::resetConfigDefaults,
+                                    onFullReset = viewModel::fullFactoryReset,
                                     scrollState = settingsScrollState
                                 )
                             }

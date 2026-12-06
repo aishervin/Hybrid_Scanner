@@ -82,6 +82,12 @@ data class ScannerUiState(
 
     val isBusy: Boolean
         get() = isExtracting || isHybridRunning
+
+    val resumableRemainingCount: Int
+        get() = allNodes.count { it.status == NodeStatus.PENDING || it.status == NodeStatus.ALIVE }
+
+    val canResumeInterrupted: Boolean
+        get() = !isBusy && (phaseStatus == ScanPhaseStatus.INTERRUPTED || phaseStatus == ScanPhaseStatus.ERROR) && resumableRemainingCount > 0
 }
 
 class ScannerViewModel(application: Application) : AndroidViewModel(application) {
@@ -90,9 +96,11 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
     private val logIdGen = AtomicLong(0L)
     private val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.US)
     private val persistLock = Any()
+    private val runEpoch = AtomicLong(0L)
 
     private var activeJob: Job? = null
     private var activePipeline: ScanPipeline? = null
+
     @Volatile
     private var lastCheckpointMs: Long = 0L
 
@@ -108,13 +116,13 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
             appendLog("SYSTEM INITIALIZED. READY FOR AUTOMATED PIPELINE.", LogLevel.INFO)
         } else if (_uiState.value.phaseStatus == ScanPhaseStatus.INTERRUPTED) {
             val verifiedCount = _uiState.value.verifiedUris.size
+            val remainingCount = _uiState.value.resumableRemainingCount
             val nodeCount = _uiState.value.allNodes.size
             appendLog(
-                "Session restored ($nodeCount nodes, $verifiedCount verified). Previous scan was interrupted by OS.",
+                "Session restored ($nodeCount nodes, $verifiedCount verified, $remainingCount pending). Tap RESUME to continue from checkpoint.",
                 LogLevel.SCAN
             )
         }
-
         probeXrayEngine()
     }
 
@@ -141,7 +149,6 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
         } else {
             restoreFallbackNodes(saved)
         }
-
         val rawPhase = runCatching { ScanPhaseStatus.valueOf(saved.phaseStatus) }
             .getOrDefault(ScanPhaseStatus.IDLE)
         val wasRunning = rawPhase == ScanPhaseStatus.EXTRACTING || rawPhase == ScanPhaseStatus.SCANNING
@@ -162,15 +169,40 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
             defaultStages
         }
 
+        val pendingCount = restoredNodes.count { it.status == NodeStatus.PENDING || it.status == NodeStatus.ALIVE }
+        val restoredStats = if (restoredNodes.isNotEmpty()) {
+            saved.stats.copy(
+                tcpAlive = restoredNodes.count { it.tcpOk },
+                lowLatency = restoredNodes.count { it.status == NodeStatus.ALIVE || it.status == NodeStatus.VERIFIED },
+                verified = restoredNodes.count { it.status == NodeStatus.VERIFIED },
+                remaining = pendingCount
+            )
+        } else {
+            saved.stats
+        }
+
+        val restoredVerified = if (saved.verifiedUris.isNotEmpty()) {
+            saved.verifiedUris
+        } else {
+            restoredNodes.filter { it.status == NodeStatus.VERIFIED }
+                .sortedByDescending { it.qualityScore }
+                .map { it.exportUri().trim() }
+                .filter { it.isNotEmpty() }
+                .distinct()
+        }
+
         val restoredResultMode = runCatching { ResultMode.valueOf(saved.resultMode) }
             .getOrDefault(ResultMode.EXTRACTED)
 
-        val defaultHint = if (saved.verifiedUris.isNotEmpty()) {
-            "Restored ${saved.verifiedUris.size} verified configs from last session."
-        } else if (saved.extractedUris.isNotEmpty()) {
-            "Restored ${saved.extractedUris.size} extracted configs. Run Hybrid Scan to verify real traffic."
-        } else {
-            "Leave input empty for default pool and tap START for automated mining + real payload scan."
+        val defaultHint = when {
+            wasRunning && pendingCount > 0 ->
+                "Interrupted at ${restoredNodes.size - pendingCount}/${restoredNodes.size} nodes. Tap RESUME SCAN to finish remaining $pendingCount."
+            restoredVerified.isNotEmpty() ->
+                "Restored ${restoredVerified.size} verified configs from last session."
+            saved.extractedUris.isNotEmpty() ->
+                "Restored ${saved.extractedUris.size} extracted configs. Run Hybrid Scan to verify real traffic."
+            else ->
+                "Leave input empty for default pool and tap START for automated mining + real payload scan."
         }
 
         return ScannerUiState(
@@ -187,7 +219,7 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
             exportBase64 = saved.exportBase64,
             scanConfig = saved.scanConfig,
             extractedUris = saved.extractedUris,
-            verifiedUris = saved.verifiedUris,
+            verifiedUris = restoredVerified,
             allNodes = restoredNodes,
             logs = saved.logs.takeLast(250),
             stages = restoredStages,
@@ -197,11 +229,11 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
                 .getOrDefault(NodeSortMode.BEST),
             nodeStatusFilter = runCatching { NodeStatusFilter.valueOf(saved.nodeStatusFilter) }
                 .getOrDefault(NodeStatusFilter.LIVE),
-            stats = saved.stats,
+            stats = restoredStats,
             phaseStatus = restoredPhase,
             termStatusText = restoredTermStatus,
             overallProgress = saved.overallProgress,
-            resultHint = saved.resultHint.ifBlank { defaultHint },
+            resultHint = if (wasRunning) defaultHint else saved.resultHint.ifBlank { defaultHint },
             savedLocalPath = saved.savedLocalPath
         )
     }
@@ -356,11 +388,11 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun resetSession() {
+        runEpoch.incrementAndGet()
         activePipeline?.stop()
         activeJob?.cancel()
         activePipeline = null
         activeJob = null
-
         _uiState.update { cur ->
             cur.copy(
                 rawInput = "",
@@ -385,6 +417,26 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
             )
         }
         appendLog("Session reset. Ready for new automated pipeline.", LogLevel.INFO)
+        prefs.clearSessionFile()
+        persistState(immediate = true)
+    }
+
+    fun fullFactoryReset() {
+        resetSession()
+        val defaults = ScanConfig.hybridPreset()
+        _uiState.update { cur ->
+            cur.copy(
+                remark = DefaultSources.DEFAULT_REMARK,
+                maxOutputText = DefaultSources.DEFAULT_MAX_OUTPUT.toString(),
+                protocols = DefaultSources.DEFAULT_PROTOCOLS,
+                transports = DefaultSources.DEFAULT_TRANSPORTS,
+                autoRunHybrid = true,
+                exportBase64 = false,
+                scanConfig = defaults,
+                nodeSortMode = NodeSortMode.BEST,
+                toastMessage = "All settings and session data reset"
+            )
+        }
         prefs.clearSessionFile()
         persistState(immediate = true)
     }
@@ -428,6 +480,7 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
             .coerceIn(1, 20000)
         val shouldAutoHybrid = _uiState.value.autoRunHybrid
 
+        val epoch = runEpoch.incrementAndGet()
         activeJob = viewModelScope.launch(Dispatchers.IO) {
             _uiState.update {
                 it.copy(
@@ -449,6 +502,7 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
                     }
                 )
             }
+
             try {
                 val summary = SubscriptionParser.extractAndScore(
                     rawInput = _uiState.value.rawInput,
@@ -500,8 +554,9 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
                     return@launch
                 }
 
+                if (epoch != runEpoch.get()) return@launch
                 if (shouldAutoHybrid) {
-                    executeHybridPipeline(preParsedNodes = summary.nodes, rawInputs = null)
+                    executeHybridPipeline(preParsedNodes = summary.nodes, rawInputs = null, resumeExisting = false, runEpochSnapshot = epoch)
                 } else {
                     appendLog("Auto-Hybrid is OFF. Press HYBRID SCAN to verify real upload + download.", LogLevel.SCAN)
                     _uiState.update {
@@ -516,6 +571,7 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
                     persistState(immediate = true)
                 }
             } catch (_: CancellationException) {
+                if (epoch != runEpoch.get()) return@launch
                 appendLog("Operation cancelled by user.", LogLevel.ERROR)
                 _uiState.update {
                     it.copy(
@@ -528,6 +584,7 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
                 }
                 persistState(immediate = true)
             } catch (e: Throwable) {
+                if (epoch != runEpoch.get()) return@launch
                 appendLog("Extraction error: ${e.message ?: "unknown"}", LogLevel.ERROR)
                 _uiState.update {
                     it.copy(
@@ -549,7 +606,6 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
         if (state.isBusy) return
 
         val existingNodes = if (state.extractedUris.isNotEmpty() && state.allNodes.isNotEmpty()) {
-            // Re-use already extracted nodes without re-downloading/re-parsing.
             state.allNodes
         } else {
             emptyList()
@@ -568,44 +624,86 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
             return
         }
 
+        val epoch = runEpoch.incrementAndGet()
         activeJob = viewModelScope.launch(Dispatchers.IO) {
             executeHybridPipeline(
                 preParsedNodes = existingNodes.ifEmpty { null },
-                rawInputs = inputs.ifEmpty { null }
+                rawInputs = inputs.ifEmpty { null },
+                resumeExisting = false,
+                runEpochSnapshot = epoch
+            )
+        }
+    }
+
+    fun resumeInterruptedScan() {
+        val state = _uiState.value
+        if (state.isBusy || state.allNodes.isEmpty()) return
+        val epoch = runEpoch.incrementAndGet()
+        activeJob = viewModelScope.launch(Dispatchers.IO) {
+            executeHybridPipeline(
+                preParsedNodes = state.allNodes,
+                rawInputs = null,
+                resumeExisting = true,
+                runEpochSnapshot = epoch
             )
         }
     }
 
     private suspend fun executeHybridPipeline(
         preParsedNodes: List<ProxyNode>?,
-        rawInputs: List<String>?
+        rawInputs: List<String>?,
+        resumeExisting: Boolean,
+        runEpochSnapshot: Long
     ) {
         val state = _uiState.value
         val candidateCount = preParsedNodes?.size ?: state.extractedUris.size.takeIf { it > 0 } ?: rawInputs?.size ?: 0
         lastCheckpointMs = System.currentTimeMillis()
+
+        val preservedVerified = if (resumeExisting && preParsedNodes != null) {
+            preParsedNodes.filter { it.status == NodeStatus.VERIFIED }
+                .sortedByDescending { it.qualityScore }
+                .mapNotNull { it.exportUri().trim().takeIf { u -> u.isNotEmpty() } }
+                .distinct()
+        } else {
+            emptyList()
+        }
 
         _uiState.update {
             it.copy(
                 isExtracting = false,
                 isHybridRunning = true,
                 phaseStatus = ScanPhaseStatus.SCANNING,
-                termStatusText = "SCANNING",
-                overallProgress = 0.05f,
-                verifiedUris = emptyList(),
+                termStatusText = if (resumeExisting) "RESUMING" else "SCANNING",
+                overallProgress = if (resumeExisting) maxOf(it.overallProgress, 0.1f) else 0.05f,
+                verifiedUris = preservedVerified,
                 resultMode = ResultMode.EXTRACTED,
                 showScanStats = true,
-                stats = ScanStats(
-                    total = maxOf(it.stats.total, candidateCount),
-                    unique = candidateCount,
-                    remaining = candidateCount
-                ),
-                stages = resetStages(),
-                resultHint = "Running 3-stage Hybrid Scan (TCP → Xray Ping → Real Payload)…"
+                stats = if (resumeExisting && preParsedNodes != null) {
+                    ScanStats(
+                        total = maxOf(it.stats.total, candidateCount),
+                        unique = candidateCount,
+                        tcpAlive = preParsedNodes.count { n -> n.tcpOk },
+                        lowLatency = preParsedNodes.count { n -> n.status == NodeStatus.ALIVE || n.status == NodeStatus.VERIFIED },
+                        verified = preservedVerified.size,
+                        remaining = preParsedNodes.count { n -> n.status == NodeStatus.PENDING || n.status == NodeStatus.ALIVE }
+                    )
+                } else {
+                    ScanStats(
+                        total = maxOf(it.stats.total, candidateCount),
+                        unique = candidateCount,
+                        remaining = candidateCount
+                    )
+                },
+                stages = if (resumeExisting) it.stages else resetStages(),
+                resultHint = if (resumeExisting) {
+                    "Resuming interrupted scan from checkpoint…"
+                } else {
+                    "Running 3-stage Hybrid Scan (TCP → Xray Ping → Real Payload)…"
+                }
             )
         }
 
-        appendLog("━━━ HYBRID SCAN START ━━━", LogLevel.SCAN)
-        appendLog("Scanning $candidateCount candidate(s) through Xray real-payload pipeline…", LogLevel.INFO)
+        appendLog(if (resumeExisting) "━━━ RESUMING HYBRID SCAN ━━━" else "━━━ HYBRID SCAN START ━━━", LogLevel.SCAN)
 
         val pipeline = ScanPipeline(
             context = getApplication(),
@@ -640,7 +738,7 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
                         nextStages[stage] = StageProgress(stage, StageState.ACTIVE, done, total)
                         cur.copy(
                             stages = nextStages,
-                            overallProgress = pct.coerceIn(0.05f, 0.99f),
+                            overallProgress = maxOf(cur.overallProgress, pct.coerceIn(0.05f, 0.99f)),
                             termStatusText = "$stageLabel $done/$total"
                         )
                     }
@@ -655,16 +753,23 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
                 }
 
                 override fun onNodesUpdated(nodes: List<ProxyNode>, stats: ScanStats) {
+                    val liveVerified = nodes
+                        .filter { it.status == NodeStatus.VERIFIED }
+                        .sortedByDescending { it.qualityScore }
+                        .mapNotNull { it.exportUri().trim().takeIf { u -> u.isNotEmpty() } }
+                        .distinct()
+
                     _uiState.update { cur ->
                         cur.copy(
                             allNodes = nodes,
+                            verifiedUris = liveVerified,
                             stats = stats.copy(
                                 total = maxOf(cur.stats.total, stats.total)
                             )
                         )
                     }
                     val now = System.currentTimeMillis()
-                    if (now - lastCheckpointMs >= 12_000L) {
+                    if (now - lastCheckpointMs >= 1_500L) {
                         lastCheckpointMs = now
                         persistState(immediate = false)
                     }
@@ -675,13 +780,11 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
 
         try {
             val finalNodes = if (preParsedNodes != null) {
-                pipeline.runNodes(preParsedNodes)
+                pipeline.runNodes(preParsedNodes, resumeExisting = resumeExisting)
             } else {
                 pipeline.run(rawInputs ?: emptyList())
             }
 
-            // Sort verified nodes fastest/highest-quality first so exports
-            // deliver the best configs at the very top.
             val sortedVerifiedNodes = finalNodes
                 .filter { it.status == NodeStatus.VERIFIED }
                 .sortedByDescending { it.qualityScore }
@@ -745,25 +848,27 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
             persistState(immediate = true)
         } catch (_: CancellationException) {
             pipeline.stop()
-            appendLog("Hybrid Scan cancelled by user.", LogLevel.ERROR)
+            if (runEpochSnapshot != runEpoch.get()) return
+            appendLog("Hybrid Scan paused/cancelled by user. Progress saved.", LogLevel.SCAN)
             _uiState.update {
                 it.copy(
                     isHybridRunning = false,
                     phaseStatus = ScanPhaseStatus.INTERRUPTED,
                     termStatusText = "INTERRUPTED",
-                    resultHint = "Scan cancelled. Partial node data & extracted list are preserved."
+                    resultHint = "Scan paused. Tap RESUME SCAN to continue remaining ${it.resumableRemainingCount} nodes."
                 )
             }
             persistState(immediate = true)
         } catch (e: Throwable) {
             pipeline.stop()
+            if (runEpochSnapshot != runEpoch.get()) return
             appendLog("Hybrid Scan failed: ${e.message ?: "unknown error"}", LogLevel.ERROR)
             _uiState.update {
                 it.copy(
                     isHybridRunning = false,
                     phaseStatus = ScanPhaseStatus.ERROR,
                     termStatusText = "SCAN ERROR",
-                    resultHint = "Scan failed, extracted list preserved. Fix error and run Hybrid Scan again.",
+                    resultHint = "Scan failed, partial progress preserved. Tap RESUME or RE-RUN.",
                     toastMessage = e.message ?: "Hybrid Scan failed"
                 )
             }

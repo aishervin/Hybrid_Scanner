@@ -1,7 +1,4 @@
 <?xml version="1.0" encoding="utf-8"?>
-<inset xmlns:android="http://schemas.android.com/apk/res/android"
-    android:drawable="@drawable/shen_emblem"
-    android:insetLeft="24%"
-    android:insetRight="24%"
-    android:insetTop="24%"
-    android:insetBottom="24%" />
+<bitmap xmlns:android="http://schemas.android.com/apk/res/android"
+    android:gravity="fill"
+    android:src="@drawable/shen_emblem_adaptive" />
