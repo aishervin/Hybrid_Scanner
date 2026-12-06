@@ -60,6 +60,7 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import com.example.R
+import com.example.model.NodeStatus
 import com.example.ui.components.AnimatedGridBackground
 import com.example.ui.screens.NodesScreen
 import com.example.ui.screens.ScannerScreen
@@ -102,8 +103,7 @@ fun MainScreen(viewModel: ScannerViewModel = viewModel()) {
     val backStack by navController.currentBackStackEntryAsState()
     val currentDest = backStack?.destination?.route
     val snackbarHostState = remember { SnackbarHostState() }
-    // Hoisted here (outside the NavHost) so the Settings page keeps its
-    // scroll position when switching tabs instead of jumping to the top.
+
     val settingsScrollState = rememberScrollState()
 
     LaunchedEffect(uiState.toastMessage) {
@@ -122,9 +122,12 @@ fun MainScreen(viewModel: ScannerViewModel = viewModel()) {
         )
     }
 
-    // Selection is driven by an explicit index, not by comparing reflective
-    // class names to the navigation route string (that comparison could get
-    // stuck highlighting the first tab).
+    val liveNodeCount = remember(uiState.allNodes) {
+        val verified = uiState.allNodes.count { it.status == NodeStatus.VERIFIED }
+        if (verified > 0) verified
+        else uiState.allNodes.count { it.status == NodeStatus.ALIVE }
+    }
+
     var selectedIndex by remember { mutableIntStateOf(0) }
 
     fun indexForRoute(route: String?): Int = when {
@@ -140,7 +143,7 @@ fun MainScreen(viewModel: ScannerViewModel = viewModel()) {
     fun isSelected(item: NavItem): Boolean = selectedIndex == item.index
 
     fun navigateTo(route: AppRoute, index: Int) {
-        selectedIndex = index // instant highlight, before NavHost settles
+        selectedIndex = index
         navController.navigate(route) {
             popUpTo(AppRoute.Scanner) { saveState = true }
             launchSingleTop = true
@@ -150,10 +153,8 @@ fun MainScreen(viewModel: ScannerViewModel = viewModel()) {
 
     Box(modifier = Modifier.fillMaxSize()) {
         AnimatedGridBackground()
-
         BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
             val useRail = maxWidth >= 840.dp
-
             Scaffold(
                 containerColor = Color.Transparent,
                 contentWindowInsets = WindowInsets.safeDrawing,
@@ -172,8 +173,9 @@ fun MainScreen(viewModel: ScannerViewModel = viewModel()) {
                             navItems.forEach { item ->
                                 val selected = isSelected(item)
                                 val baseLabel = stringResource(item.labelRes)
-                                val label = if (item.route == AppRoute.Nodes && uiState.allNodes.isNotEmpty()) {
-                                    "$baseLabel (${uiState.allNodes.size})"
+                                val badgeCount = if (liveNodeCount > 0) liveNodeCount else uiState.allNodes.size
+                                val label = if (item.route == AppRoute.Nodes && badgeCount > 0) {
+                                    "$baseLabel ($badgeCount)"
                                 } else {
                                     baseLabel
                                 }
@@ -208,9 +210,10 @@ fun MainScreen(viewModel: ScannerViewModel = viewModel()) {
 
                     Column(modifier = Modifier.fillMaxSize()) {
                         if (!useRail) {
+                            val badgeCount = if (liveNodeCount > 0) liveNodeCount else uiState.allNodes.size
                             TopSegmentedNavBar(
                                 navItems = navItems,
-                                nodeCount = uiState.allNodes.size,
+                                nodeCount = badgeCount,
                                 isSelected = ::isSelected,
                                 onSelect = ::navigateTo
                             )
@@ -228,11 +231,15 @@ fun MainScreen(viewModel: ScannerViewModel = viewModel()) {
                                     onAttachFile = viewModel::appendFileContent,
                                     onRemarkChange = viewModel::updateRemark,
                                     onMaxOutputChange = viewModel::updateMaxOutput,
+                                    onSelectMaxOutputPreset = viewModel::selectMaxOutputPreset,
                                     onToggleProtocol = viewModel::toggleProtocol,
                                     onToggleTransport = viewModel::toggleTransport,
+                                    onToggleAutoRunHybrid = viewModel::toggleAutoRunHybrid,
+                                    onToggleExportFormat = viewModel::toggleExportFormat,
                                     onStartExtraction = viewModel::startExtraction,
                                     onStartHybridScan = viewModel::startHybridScan,
                                     onCancelOperation = viewModel::cancelOperation,
+                                    onResetSession = viewModel::resetSession,
                                     onClearTerminal = viewModel::clearTerminal,
                                     onSetResultMode = viewModel::setResultMode,
                                     onExportContent = viewModel::getExportContent,
@@ -243,15 +250,21 @@ fun MainScreen(viewModel: ScannerViewModel = viewModel()) {
                             composable<AppRoute.Nodes> {
                                 NodesScreen(
                                     uiState = uiState,
+                                    onFilterQueryChange = viewModel::updateNodeFilter,
+                                    onSortModeChange = viewModel::setNodeSortMode,
+                                    onStatusFilterChange = viewModel::setNodeStatusFilter,
                                     onNotify = viewModel::notifyToast
                                 )
                             }
                             composable<AppRoute.Settings> {
                                 SettingsScreen(
                                     config = uiState.scanConfig,
+                                    autoRunHybrid = uiState.autoRunHybrid,
                                     xrayReady = uiState.xrayReady,
                                     xrayVersion = uiState.xrayVersion,
+                                    xrayMajorVersion = uiState.xrayMajorVersion,
                                     onUpdateConfig = viewModel::updateScanConfig,
+                                    onToggleAutoRunHybrid = viewModel::toggleAutoRunHybrid,
                                     onResetDefaults = viewModel::resetConfigDefaults,
                                     scrollState = settingsScrollState
                                 )
@@ -298,7 +311,6 @@ private fun TopSegmentedNavBar(
                     } else {
                         baseLabel
                     }
-
                     Row(
                         modifier = Modifier
                             .weight(1f)
@@ -323,7 +335,7 @@ private fun TopSegmentedNavBar(
                             imageVector = if (selected) item.selectedIcon else item.unselectedIcon,
                             contentDescription = null,
                             tint = if (selected) GoldBright else TextMuted,
-                            modifier = Modifier.size(14.dp)
+                            modifier = Modifier.size(15.dp)
                         )
                         Text(
                             text = " $label",

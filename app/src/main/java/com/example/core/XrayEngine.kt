@@ -21,11 +21,7 @@ class XrayEngine(
         File(context.filesDir, "xray_dat").apply { mkdirs() }.absolutePath
     }
 
-    // The JNI layer is not thread safe. startBatch, stop() and version probes
-    // must never touch it at the same time (cancel + pipeline used to do that
-    // and could take the whole process down).
     private val nativeLock = Any()
-
     val excludedSignatures = mutableSetOf<String>()
 
     data class LibResponse(
@@ -34,7 +30,6 @@ class XrayEngine(
         val error: String
     )
 
-    /** Runs a JNI call under one lock; a native failure becomes a normal result. */
     private fun <T> native(default: T, block: () -> T): T =
         synchronized(nativeLock) {
             runCatching(block).getOrDefault(default)
@@ -98,7 +93,7 @@ class XrayEngine(
     private fun isPortOpen(port: Int): Boolean {
         return runCatching {
             Socket().use { socket ->
-                socket.connect(InetSocketAddress("127.0.0.1", port), 200)
+                socket.connect(InetSocketAddress("127.0.0.1", port), 150)
                 true
             }
         }.getOrDefault(false)
@@ -107,32 +102,25 @@ class XrayEngine(
     suspend fun startBatch(nodes: List<ProxyNode>): Map<String, Int> {
         if (nodes.isEmpty()) return emptyMap()
         stop()
-
         val allowLegacyInsecure = config.tlsInsecure && majorVersion() < 26
         val pending = nodes.toMutableList()
         val maxAttempts = minOf(30, nodes.size + 1)
-
         for (attempt in 0 until maxAttempts) {
             val active = pending.filter { it.signature !in excludedSignatures }
             if (active.isEmpty()) return emptyMap()
-
             val ports = allocateFreePorts(active.size)
             if (ports.size != active.size) return emptyMap()
-
             val jsonCfg = XrayConfigBuilder.buildConfig(active, ports, allowLegacyInsecure)
             val reqB64 = native("") { LibXray.newXrayRunFromJSONRequest(datDir, jsonCfg) }
             val resp = decodeResponse(native("") { LibXray.runXrayFromJSON(reqB64) })
-
             if (resp.success) {
-                // Cap the wait even for configs persisted with the old 8s
-                // default: a batch that is not up in ~6s is not usable.
                 val deadlineMs = System.currentTimeMillis() +
                     (config.xrayStartTimeoutSec.coerceIn(1.0, 6.0) * 1000).toLong()
                 while (System.currentTimeMillis() < deadlineMs) {
                     if (ports.all { isPortOpen(it) }) {
                         return active.zip(ports).associate { (n, p) -> n.signature to p }
                     }
-                    delay(50)
+                    delay(25)
                 }
                 val openMap = mutableMapOf<String, Int>()
                 for ((n, p) in active.zip(ports)) {
@@ -153,7 +141,6 @@ class XrayEngine(
                     excludedSignatures.add(active.first().signature)
                     return emptyMap()
                 }
-                // Let the caller isolate the offending config(s) one by one.
                 throw IllegalStateException(
                     resp.error.ifBlank { "Xray rejected batch of ${active.size} configs" }
                 )

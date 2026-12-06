@@ -4,11 +4,11 @@ import kotlinx.serialization.Serializable
 
 @Serializable
 data class ScanConfig(
-    val maxConcurrency: Int = 120,
-    val tcpTimeoutSec: Double = 1.5,
-    val httpTimeoutSec: Double = 5.0,
+    val maxConcurrency: Int = 160,
+    val tcpTimeoutSec: Double = 1.2,
+    val httpTimeoutSec: Double = 4.0,
     val latencyLimitMs: Double = 5000.0,
-    val jitterLimitMs: Double = 220.0,
+    val jitterLimitMs: Double = 350.0,
     val latencySamples: Int = 1,
     val downloadBytes: Int = 32768,
     val uploadBytes: Int = 16384,
@@ -22,10 +22,71 @@ data class ScanConfig(
     val downloadUrl: String = "http://speed.cloudflare.com/__down",
     val uploadUrl: String = "http://speed.cloudflare.com/__up",
     val tlsInsecure: Boolean = true,
-    // Lower default: a rejected Xray batch must never block the pipeline.
     val xrayStartTimeoutSec: Double = 5.0
-)
+) {
+    companion object {
+        fun hybridPreset(): ScanConfig = ScanConfig(
+            maxConcurrency = 160,
+            tcpTimeoutSec = 1.2,
+            httpTimeoutSec = 4.0,
+            latencyLimitMs = 5000.0,
+            jitterLimitMs = 350.0,
+            latencySamples = 1,
+            downloadBytes = 32768,
+            uploadBytes = 16384,
+            minDownloadBytes = 16384,
+            minUploadBytes = 8192,
+            minThroughputKbps = 2.0,
+            xrayStartTimeoutSec = 5.0
+        )
 
+        fun strictPreset(): ScanConfig = ScanConfig(
+            maxConcurrency = 100,
+            tcpTimeoutSec = 2.0,
+            httpTimeoutSec = 6.0,
+            latencyLimitMs = 600.0,
+            jitterLimitMs = 150.0,
+            latencySamples = 2,
+            downloadBytes = 65536,
+            uploadBytes = 32768,
+            minDownloadBytes = 32768,
+            minUploadBytes = 16384,
+            minThroughputKbps = 15.0,
+            xrayStartTimeoutSec = 5.0
+        )
+    }
+
+    fun detectPreset(): ScanPreset {
+        val h = hybridPreset()
+        val s = strictPreset()
+        return when {
+            matchesCore(h) -> ScanPreset.HYBRID
+            matchesCore(s) -> ScanPreset.STRICT
+            else -> ScanPreset.CUSTOM
+        }
+    }
+
+    private fun matchesCore(other: ScanConfig): Boolean =
+        maxConcurrency == other.maxConcurrency &&
+            tcpTimeoutSec == other.tcpTimeoutSec &&
+            httpTimeoutSec == other.httpTimeoutSec &&
+            latencyLimitMs == other.latencyLimitMs &&
+            jitterLimitMs == other.jitterLimitMs &&
+            latencySamples == other.latencySamples &&
+            downloadBytes == other.downloadBytes &&
+            uploadBytes == other.uploadBytes &&
+            minDownloadBytes == other.minDownloadBytes &&
+            minUploadBytes == other.minUploadBytes &&
+            minThroughputKbps == other.minThroughputKbps
+}
+
+enum class ScanPreset(val title: String, val subtitle: String) {
+    HYBRID("HYBRID", "Fast · Ping ≤ 5000ms · 32KB DL / 16KB UL"),
+    STRICT("STRICT", "Quality · Ping ≤ 600ms · 2 samples · 64KB DL"),
+    CUSTOM("CUSTOM", "Manual tuning active")
+}
+
+@Serializable
 enum class ScanPhaseStatus(val label: String) {
     IDLE("IDLE"),
     EXTRACTING("EXTRACTING"),
@@ -35,18 +96,21 @@ enum class ScanPhaseStatus(val label: String) {
     INTERRUPTED("INTERRUPTED")
 }
 
+@Serializable
 enum class PipelineStage {
     TCP,
     LATENCY,
     PAYLOAD
 }
 
+@Serializable
 enum class StageState {
     IDLE,
     ACTIVE,
     DONE
 }
 
+@Serializable
 data class StageProgress(
     val stage: PipelineStage,
     val state: StageState = StageState.IDLE,
@@ -69,11 +133,10 @@ data class ScanStats(
     val tcpAlive: Int = 0,
     val lowLatency: Int = 0,
     val verified: Int = 0,
-    // Live counter: nodes that can still become VERIFIED. It starts at the
-    // initial extraction count and counts down as configs fail each stage.
     val remaining: Int = 0
 )
 
+@Serializable
 enum class LogLevel(val badge: String) {
     INFO("INFO"),
     SCAN("SCAN"),
@@ -81,6 +144,7 @@ enum class LogLevel(val badge: String) {
     ERROR("ERROR")
 }
 
+@Serializable
 data class TerminalLogEntry(
     val id: Long,
     val timestamp: String,
@@ -88,9 +152,26 @@ data class TerminalLogEntry(
     val message: String
 )
 
+@Serializable
 enum class ResultMode {
     EXTRACTED,
     VERIFIED
+}
+
+@Serializable
+enum class NodeSortMode(val label: String, val description: String) {
+    BEST("BEST RANK", "Verified first (speed + low ping), then Ping OK by lowest latency"),
+    PING("LOWEST PING", "Verified & Ping OK ordered by fastest Xray HTTP / TCP ping"),
+    SPEED("TOP SPEED", "Highest real download & upload throughput first"),
+    JITTER("STABILITY", "Lowest ping jitter & steadier connections first")
+}
+
+@Serializable
+enum class NodeStatusFilter(val label: String) {
+    LIVE("LIVE"),
+    VERIFIED("VERIFIED"),
+    ALL("ALL"),
+    FAILED("FAILED")
 }
 
 data class ProtocolOption(

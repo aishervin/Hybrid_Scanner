@@ -5,7 +5,7 @@ import com.example.model.TransportOption
 
 object DefaultSources {
     const val DEFAULT_REMARK = "Join ☬SHΞN™ 🚸 [Telegramer.page.dev] "
-    const val DEFAULT_MAX_OUTPUT = 2000
+    const val DEFAULT_MAX_OUTPUT = 500
 
     val DEFAULT_PROTOCOLS = listOf(
         ProtocolOption("vless", "VLESS", true),

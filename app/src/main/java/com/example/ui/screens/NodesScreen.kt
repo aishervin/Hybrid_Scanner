@@ -11,6 +11,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -24,13 +25,18 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.Radar
+import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
@@ -48,11 +54,14 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.model.NodeSortMode
 import com.example.model.NodeStatus
+import com.example.model.NodeStatusFilter
 import com.example.model.ProxyNode
 import com.example.model.formatKbps
 import com.example.model.formatMs
@@ -62,12 +71,18 @@ import com.example.ui.theme.ChartEmerald
 import com.example.ui.theme.ChartTeal
 import com.example.ui.theme.GoldAccent
 import com.example.ui.theme.GoldBorder
+import com.example.ui.theme.GoldBright
 import com.example.ui.theme.GoldTint
 import com.example.ui.theme.JetBrainsMonoFamily
+import com.example.ui.theme.StatusBad
+import com.example.ui.theme.StatusBadBg
 import com.example.ui.theme.StatusGood
 import com.example.ui.theme.StatusGoodBg
 import com.example.ui.theme.StatusInfo
 import com.example.ui.theme.StatusInfoBg
+import com.example.ui.theme.StatusWarn
+import com.example.ui.theme.StatusWarnBg
+import com.example.ui.theme.SubtleBorder
 import com.example.ui.theme.SurfaceInput
 import com.example.ui.theme.TextDim
 import com.example.ui.theme.TextMuted
@@ -76,68 +91,293 @@ import com.example.ui.theme.TextPrimary
 @Composable
 fun NodesScreen(
     uiState: ScannerUiState,
+    onFilterQueryChange: (String) -> Unit,
+    onSortModeChange: (NodeSortMode) -> Unit,
+    onStatusFilterChange: (NodeStatusFilter) -> Unit,
     onNotify: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val clipboard = LocalClipboardManager.current
 
-    // Only live candidates are shown, ordered by real download speed and
-    // then latency. Because it is derived from uiState.allNodes, every node
-    // update re-sorts the list automatically (verified nodes jump to top).
-    val liveNodes = remember(uiState.allNodes) {
-        uiState.allNodes
-            .filter { it.status == NodeStatus.VERIFIED || it.status == NodeStatus.ALIVE }
-            .sortedWith(
-                compareByDescending<ProxyNode> { it.downloadKbps ?: -1.0 }
-                    .thenBy { it.latencyMs ?: Double.MAX_VALUE }
+    val counts = remember(uiState.allNodes) {
+        var verified = 0
+        var alive = 0
+        var failed = 0
+        for (n in uiState.allNodes) {
+            when (n.status) {
+                NodeStatus.VERIFIED -> verified++
+                NodeStatus.ALIVE -> alive++
+                NodeStatus.DEAD, NodeStatus.BRAINDEAD, NodeStatus.SLOW, NodeStatus.ERROR, NodeStatus.UNVERIFIED -> failed++
+                NodeStatus.PENDING -> Unit
+            }
+        }
+        Triple(verified, alive, failed)
+    }
+    val verifiedCount = counts.first
+    val aliveOnlyCount = counts.second
+    val failedCount = counts.third
+    val liveCount = verifiedCount + aliveOnlyCount
+
+    val displayedNodes = remember(
+        uiState.allNodes,
+        uiState.nodeFilterQuery,
+        uiState.nodeSortMode,
+        uiState.nodeStatusFilter
+    ) {
+        val q = uiState.nodeFilterQuery.trim().lowercase()
+        val filtered = uiState.allNodes.filter { n ->
+            val statusMatches = when (uiState.nodeStatusFilter) {
+                NodeStatusFilter.LIVE -> n.status == NodeStatus.VERIFIED || n.status == NodeStatus.ALIVE
+                NodeStatusFilter.VERIFIED -> n.status == NodeStatus.VERIFIED
+                NodeStatusFilter.ALL -> true
+                NodeStatusFilter.FAILED -> n.status == NodeStatus.DEAD ||
+                    n.status == NodeStatus.BRAINDEAD ||
+                    n.status == NodeStatus.SLOW ||
+                    n.status == NodeStatus.ERROR ||
+                    n.status == NodeStatus.UNVERIFIED
+            }
+            if (!statusMatches) return@filter false
+            if (q.isEmpty()) return@filter true
+            n.name.lowercase().contains(q) ||
+                n.address.lowercase().contains(q) ||
+                n.protocol.lowercase().contains(q) ||
+                n.displayTransport.lowercase().contains(q) ||
+                n.note.lowercase().contains(q)
+        }
+
+        val statusRank: (ProxyNode) -> Int = { n ->
+            when (n.status) {
+                NodeStatus.VERIFIED -> 0
+                NodeStatus.ALIVE -> 1
+                NodeStatus.SLOW -> 2
+                NodeStatus.PENDING -> 3
+                NodeStatus.UNVERIFIED -> 4
+                NodeStatus.BRAINDEAD -> 5
+                NodeStatus.DEAD -> 6
+                NodeStatus.ERROR -> 7
+            }
+        }
+
+        when (uiState.nodeSortMode) {
+            NodeSortMode.BEST -> filtered.sortedWith(
+                compareBy<ProxyNode> { statusRank(it) }
+                    .thenByDescending { it.qualityScore }
+                    .thenBy { it.latencyMs ?: it.tcpMs ?: Double.MAX_VALUE }
+                    .thenByDescending { it.score }
             )
+            NodeSortMode.PING -> filtered.sortedWith(
+                compareBy<ProxyNode> { statusRank(it) }
+                    .thenBy { it.latencyMs ?: it.tcpMs ?: Double.MAX_VALUE }
+                    .thenByDescending { it.downloadKbps ?: -1.0 }
+            )
+            NodeSortMode.SPEED -> filtered.sortedWith(
+                compareBy<ProxyNode> { statusRank(it) }
+                    .thenByDescending { it.downloadKbps ?: -1.0 }
+                    .thenByDescending { it.uploadKbps ?: -1.0 }
+                    .thenBy { it.latencyMs ?: it.tcpMs ?: Double.MAX_VALUE }
+            )
+            NodeSortMode.JITTER -> filtered.sortedWith(
+                compareBy<ProxyNode> { statusRank(it) }
+                    .thenBy { it.jitterMs ?: Double.MAX_VALUE }
+                    .thenBy { it.latencyMs ?: it.tcpMs ?: Double.MAX_VALUE }
+            )
+        }
     }
 
     LazyColumn(
         modifier = modifier.fillMaxSize(),
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp)
+        verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         item {
             LiveSummaryRow(
-                alive = uiState.allNodes.count { it.status == NodeStatus.ALIVE },
-                verified = uiState.allNodes.count { it.status == NodeStatus.VERIFIED },
+                pingOk = liveCount,
+                verified = verifiedCount,
                 remaining = uiState.stats.remaining,
-                isRunning = uiState.isHybridRunning
+                isRunning = uiState.isBusy
             )
         }
 
-        // The distribution chart stays exactly as it was — it is the useful part.
         item {
             LatencyDistributionCard(nodes = uiState.allNodes)
         }
 
         item {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Text(
-                    text = "LIVE NODES",
-                    fontFamily = JetBrainsMonoFamily,
-                    fontWeight = FontWeight.ExtraBold,
-                    fontSize = 12.sp,
-                    letterSpacing = 1.sp,
-                    color = GoldAccent
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                OutlinedTextField(
+                    value = uiState.nodeFilterQuery,
+                    onValueChange = onFilterQueryChange,
+                    singleLine = true,
+                    placeholder = {
+                        Text(
+                            text = "Filter by host, protocol, transport, or note…",
+                            fontSize = 12.sp,
+                            color = TextMuted.copy(alpha = 0.6f)
+                        )
+                    },
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Outlined.Search,
+                            contentDescription = null,
+                            tint = GoldAccent,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    },
+                    trailingIcon = {
+                        if (uiState.nodeFilterQuery.isNotEmpty()) {
+                            IconButton(onClick = { onFilterQueryChange("") }) {
+                                Icon(
+                                    imageVector = Icons.Outlined.Close,
+                                    contentDescription = "Clear filter",
+                                    tint = TextMuted,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                        }
+                    },
+                    textStyle = TextStyle(
+                        fontFamily = JetBrainsMonoFamily,
+                        fontSize = 12.sp,
+                        color = TextPrimary
+                    ),
+                    shape = RoundedCornerShape(12.dp),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedContainerColor = SurfaceInput,
+                        unfocusedContainerColor = SurfaceInput,
+                        focusedBorderColor = GoldAccent,
+                        unfocusedBorderColor = GoldBorder
+                    ),
+                    modifier = Modifier.fillMaxWidth()
                 )
-                Text(
-                    text = "sorted by speed · ${liveNodes.size}",
-                    fontFamily = JetBrainsMonoFamily,
-                    fontSize = 10.sp,
-                    color = TextMuted
-                )
+
+                // Status Filter Chips
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    val filterItems = listOf(
+                        NodeStatusFilter.LIVE to liveCount,
+                        NodeStatusFilter.VERIFIED to verifiedCount,
+                        NodeStatusFilter.ALL to uiState.allNodes.size,
+                        NodeStatusFilter.FAILED to failedCount
+                    )
+                    filterItems.forEach { (filter, cnt) ->
+                        val selected = uiState.nodeStatusFilter == filter
+                        Surface(
+                            shape = RoundedCornerShape(99.dp),
+                            color = if (selected) GoldTint else SurfaceInput,
+                            border = BorderStroke(1.dp, if (selected) GoldAccent else SubtleBorder),
+                            modifier = Modifier.clickable { onStatusFilterChange(filter) }
+                        ) {
+                            Text(
+                                text = "${filter.label} ($cnt)",
+                                fontFamily = JetBrainsMonoFamily,
+                                fontWeight = if (selected) FontWeight.ExtraBold else FontWeight.Bold,
+                                fontSize = 10.sp,
+                                color = if (selected) GoldBright else TextMuted,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
+                            )
+                        }
+                    }
+                }
+
+                // Explicit Sort Mode Bar
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "SORT:",
+                        fontFamily = JetBrainsMonoFamily,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 10.sp,
+                        color = TextDim
+                    )
+                    NodeSortMode.entries.forEach { mode ->
+                        val selected = uiState.nodeSortMode == mode
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = if (selected) StatusInfoBg else Color(0xFF0A0B0F),
+                            border = BorderStroke(
+                                1.dp,
+                                if (selected) StatusInfo.copy(alpha = 0.65f) else SubtleBorder
+                            ),
+                            modifier = Modifier.clickable { onSortModeChange(mode) }
+                        ) {
+                            Text(
+                                text = mode.label,
+                                fontFamily = JetBrainsMonoFamily,
+                                fontWeight = if (selected) FontWeight.ExtraBold else FontWeight.Bold,
+                                fontSize = 10.sp,
+                                color = if (selected) StatusInfo else TextMuted,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                            )
+                        }
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = uiState.nodeSortMode.description,
+                        fontFamily = JetBrainsMonoFamily,
+                        fontSize = 10.sp,
+                        color = TextMuted,
+                        modifier = Modifier.weight(1f).padding(end = 8.dp),
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    if (displayedNodes.isNotEmpty()) {
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = GoldTint,
+                            border = BorderStroke(1.dp, GoldBorder),
+                            modifier = Modifier.clickable {
+                                val text = displayedNodes.mapNotNull { it.exportUri().takeIf { u -> u.isNotBlank() } }
+                                    .distinct()
+                                    .joinToString("\n")
+                                if (text.isNotBlank()) {
+                                    clipboard.setText(AnnotatedString(text))
+                                    onNotify("Copied ${displayedNodes.size} listed nodes")
+                                }
+                            }
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.ContentCopy,
+                                    contentDescription = "Copy visible nodes",
+                                    tint = GoldBright,
+                                    modifier = Modifier.size(13.dp)
+                                )
+                                Text(
+                                    text = "COPY (${displayedNodes.size})",
+                                    fontFamily = JetBrainsMonoFamily,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 10.sp,
+                                    color = GoldBright
+                                )
+                            }
+                        }
+                    }
+                }
             }
         }
 
-        if (liveNodes.isEmpty()) {
+        if (displayedNodes.isEmpty()) {
             item {
-                GlassPanel(title = "Live Nodes") {
+                GlassPanel(title = "Node Inspector") {
                     Column(
                         modifier = Modifier.fillMaxWidth().padding(vertical = 22.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
@@ -150,10 +390,11 @@ fun NodesScreen(
                             modifier = Modifier.size(36.dp)
                         )
                         Text(
-                            text = if (uiState.allNodes.isEmpty()) {
-                                "No scan results yet. Run START or HYBRID SCAN first."
-                            } else {
-                                "No live nodes yet — waiting for the first stage to pass."
+                            text = when {
+                                uiState.allNodes.isEmpty() -> "No scan results yet. Tap START on the Splitter tab."
+                                uiState.nodeStatusFilter == NodeStatusFilter.LIVE ->
+                                    "No live/verified nodes in this view yet. Tap ALL above to inspect extracted candidates."
+                                else -> "No nodes match the current filter."
                             },
                             style = MaterialTheme.typography.bodyMedium,
                             color = TextMuted
@@ -162,7 +403,7 @@ fun NodesScreen(
                 }
             }
         } else {
-            itemsIndexed(liveNodes, key = { _, node -> node.signature }) { index, node ->
+            itemsIndexed(displayedNodes, key = { _, node -> node.signature }) { index, node ->
                 NodeItemCard(
                     node = node,
                     rank = index + 1,
@@ -181,7 +422,7 @@ fun NodesScreen(
 
 @Composable
 private fun LiveSummaryRow(
-    alive: Int,
+    pingOk: Int,
     verified: Int,
     remaining: Int,
     isRunning: Boolean
@@ -190,9 +431,9 @@ private fun LiveSummaryRow(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        DashboardStatCard("ALIVE", alive, false, Modifier.weight(1f))
+        DashboardStatCard("PING OK", pingOk, false, Modifier.weight(1f))
         DashboardStatCard("VERIFIED", verified, true, Modifier.weight(1f))
-        DashboardStatCard("REMAINING", remaining, false, Modifier.weight(1f), live = isRunning)
+        DashboardStatCard("IN QUEUE", remaining, false, Modifier.weight(1f), live = isRunning)
     }
 }
 
@@ -204,32 +445,30 @@ private fun DashboardStatCard(
     modifier: Modifier = Modifier,
     live: Boolean = false
 ) {
-    val pulse by rememberInfiniteTransition(label = "statPulse").animateFloat(
+    val pulse by rememberInfiniteTransition(label = "cardPulse").animateFloat(
         initialValue = 0.35f,
         targetValue = 1f,
         animationSpec = infiniteRepeatable(tween(700), RepeatMode.Reverse),
-        label = "statPulseAlpha"
+        label = "cardPulseAlpha"
     )
+    val borderColor = when {
+        live -> GoldAccent.copy(alpha = pulse)
+        accent -> GoldAccent
+        else -> GoldBorder
+    }
     Column(
         modifier = modifier
             .clip(RoundedCornerShape(14.dp))
-            .background(if (accent) GoldTint else SurfaceInput.copy(alpha = 0.85f))
-            .border(
-                1.dp,
-                when {
-                    live -> GoldAccent.copy(alpha = pulse)
-                    accent -> GoldAccent
-                    else -> GoldBorder
-                },
-                RoundedCornerShape(14.dp)
-            )
-            .padding(horizontal = 12.dp, vertical = 10.dp)
+            .background(if (accent) GoldTint else SurfaceInput)
+            .border(if (live) 1.5.dp else 1.dp, borderColor, RoundedCornerShape(14.dp))
+            .padding(horizontal = 10.dp, vertical = 10.dp)
     ) {
         Text(
             text = label,
             fontFamily = JetBrainsMonoFamily,
             fontSize = 9.sp,
-            color = TextMuted
+            color = TextMuted,
+            maxLines = 1
         )
         Spacer(modifier = Modifier.height(3.dp))
         Text(
@@ -237,51 +476,40 @@ private fun DashboardStatCard(
             fontFamily = JetBrainsMonoFamily,
             fontWeight = FontWeight.ExtraBold,
             fontSize = 20.sp,
-            color = if (accent) GoldAccent else TextPrimary
+            color = if (accent) GoldBright else TextPrimary
         )
     }
 }
 
 @Composable
 private fun LatencyDistributionCard(nodes: List<ProxyNode>) {
-    val latencies = remember(nodes) { nodes.mapNotNull { it.latencyMs } }
-    val buckets = remember(latencies) {
-        listOf(
-            "0–50" to latencies.count { it < 50.0 },
-            "50–100" to latencies.count { it >= 50.0 && it < 100.0 },
-            "100–200" to latencies.count { it >= 100.0 && it < 200.0 },
-            "200–350" to latencies.count { it >= 200.0 && it < 350.0 },
-            "350–500" to latencies.count { it >= 350.0 && it < 500.0 },
-            "500+" to latencies.count { it >= 500.0 }
+    val sampled = remember(nodes) { nodes.filter { it.latencyMs != null } }
+    val buckets = remember(sampled) {
+        val ranges = listOf(
+            "<150" to { v: Double -> v < 150.0 },
+            "150-300" to { v: Double -> v in 150.0..299.99 },
+            "300-600" to { v: Double -> v in 300.0..599.99 },
+            "600-1.5s" to { v: Double -> v in 600.0..1499.99 },
+            "1.5s+" to { v: Double -> v >= 1500.0 }
         )
-    }
-    val metaText = remember(latencies) {
-        if (latencies.isEmpty()) {
-            "no samples yet"
-        } else {
-            val avg = latencies.average().toInt()
-            val best = latencies.min().toInt()
-            "${latencies.size} samples · avg ${avg}ms · best ${best}ms"
+        ranges.map { (label, pred) ->
+            label to sampled.count { pred(it.latencyMs ?: 0.0) }
         }
     }
 
     GlassPanel(
-        title = "Latency Distribution",
+        title = "Ping Distribution",
         headerAction = {
             Text(
-                text = metaText,
+                text = if (sampled.isEmpty()) "no samples" else "${sampled.size} sampled",
                 fontFamily = JetBrainsMonoFamily,
                 fontSize = 10.sp,
                 color = TextMuted
             )
         }
     ) {
-        Canvas(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(170.dp)
-        ) {
-            val peak = maxOf(1, buckets.maxOfOrNull { it.second } ?: 1)
+        val peak = maxOf(1, buckets.maxOf { it.second })
+        Canvas(modifier = Modifier.fillMaxWidth().height(150.dp)) {
             val left = 26.dp.toPx()
             val right = 8.dp.toPx()
             val top = 16.dp.toPx()
@@ -359,7 +587,10 @@ private fun NodeItemCard(
 ) {
     val (stBg, stFg) = when (node.status) {
         NodeStatus.VERIFIED -> StatusGoodBg to StatusGood
-        else -> StatusInfoBg to StatusInfo
+        NodeStatus.ALIVE -> StatusInfoBg to StatusInfo
+        NodeStatus.SLOW -> StatusWarnBg to StatusWarn
+        NodeStatus.PENDING -> SurfaceInput to TextMuted
+        else -> StatusBadBg to StatusBad
     }
 
     Surface(
@@ -421,7 +652,6 @@ private fun NodeItemCard(
                         overflow = TextOverflow.Ellipsis
                     )
                 }
-
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     Box(
                         modifier = Modifier

@@ -8,19 +8,35 @@ import kotlinx.serialization.json.Json
 import java.io.File
 
 class ConfigPreferences(private val context: Context) {
-    private val prefs = context.getSharedPreferences("subguard_prefs", Context.MODE_PRIVATE)
-    private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
 
-    /**
-     * Reads one atomic snapshot. Falls back to the legacy individual keys so
-     * existing installations keep their settings after the upgrade.
-     */
+    private val prefs = context.getSharedPreferences("subguard_prefs", Context.MODE_PRIVATE)
+    private val json = Json {
+        ignoreUnknownKeys = true
+        encodeDefaults = true
+        coerceInputValues = true
+    }
+    private val fileLock = Any()
+
+    private val sessionFile: File
+        get() = File(File(context.filesDir, "subguard").apply { mkdirs() }, "session_v3.json")
+
     fun loadSession(): PersistedSession {
-        val raw = prefs.getString(KEY_SESSION, null)
+        synchronized(fileLock) {
+            val file = sessionFile
+            if (file.exists()) {
+                runCatching {
+                    return json.decodeFromString<PersistedSession>(file.readText(Charsets.UTF_8))
+                }
+            }
+        }
+
+        // Fallback / one-time migration from SharedPreferences session_v2
+        val raw = prefs.getString(KEY_SESSION_V2, null)
         if (raw != null) {
             return runCatching { json.decodeFromString<PersistedSession>(raw) }
                 .getOrDefault(PersistedSession())
         }
+
         return PersistedSession(
             remark = prefs.getString(KEY_REMARK, DefaultSources.DEFAULT_REMARK)
                 ?: DefaultSources.DEFAULT_REMARK,
@@ -40,45 +56,38 @@ class ConfigPreferences(private val context: Context) {
     }
 
     /**
-     * @param immediate true uses commit() so the data is on disk before the
-     * process can be killed; false uses apply() for high frequency writes
-     * (typing) and is flushed by [persistNow] on stop.
+     * Atomically writes the full session snapshot to disk via temp file + rename
+     * so large node lists never bloat SharedPreferences or corrupt on kill.
      */
     fun saveSession(session: PersistedSession, immediate: Boolean) {
-        val editor = prefs.edit().putString(KEY_SESSION, json.encodeToString(session))
+        val encoded = json.encodeToString(session)
+        synchronized(fileLock) {
+            runCatching {
+                val target = sessionFile
+                val tmp = File(target.parentFile, "session_v3.tmp")
+                tmp.writeText(encoded, Charsets.UTF_8)
+                if (!tmp.renameTo(target)) {
+                    target.writeText(encoded, Charsets.UTF_8)
+                    tmp.delete()
+                }
+            }
+        }
+        // Keep lightweight user preferences mirrored in SharedPreferences too.
+        val editor = prefs.edit()
+            .putString(KEY_REMARK, session.remark)
+            .putInt(KEY_MAX_OUTPUT, session.maxOutput)
+            .putStringSet(KEY_PROTOCOLS, session.selectedProtocols.toSet())
+            .putStringSet(KEY_TRANSPORTS, session.selectedTransports.toSet())
+            .putString(KEY_SCAN_CONFIG, json.encodeToString(session.scanConfig))
         if (immediate) editor.commit() else editor.apply()
     }
 
-    // --- legacy accessors kept for compatibility / migration ----------------
-
-    fun loadScanConfig(): ScanConfig = loadSession().scanConfig
-
-    fun saveScanConfig(config: ScanConfig) {
-        prefs.edit().putString(KEY_SCAN_CONFIG, json.encodeToString(config)).commit()
-    }
-
-    fun loadRemark(): String = loadSession().remark
-
-    fun saveRemark(remark: String) {
-        prefs.edit().putString(KEY_REMARK, remark).commit()
-    }
-
-    fun loadMaxOutput(): Int = loadSession().maxOutput
-
-    fun saveMaxOutput(maxOutput: Int) {
-        prefs.edit().putInt(KEY_MAX_OUTPUT, maxOutput).commit()
-    }
-
-    fun loadSelectedProtocols(): Set<String> = loadSession().selectedProtocols.toSet()
-
-    fun saveSelectedProtocols(protocols: Set<String>) {
-        prefs.edit().putStringSet(KEY_PROTOCOLS, protocols).commit()
-    }
-
-    fun loadSelectedTransports(): Set<String> = loadSession().selectedTransports.toSet()
-
-    fun saveSelectedTransports(transports: Set<String>) {
-        prefs.edit().putStringSet(KEY_TRANSPORTS, transports).commit()
+    fun clearSessionFile() {
+        synchronized(fileLock) {
+            runCatching {
+                if (sessionFile.exists()) sessionFile.delete()
+            }
+        }
     }
 
     fun saveLocalExport(content: String): String {
@@ -89,7 +98,7 @@ class ConfigPreferences(private val context: Context) {
     }
 
     companion object {
-        private const val KEY_SESSION = "session_v2"
+        private const val KEY_SESSION_V2 = "session_v2"
         private const val KEY_SCAN_CONFIG = "scan_config"
         private const val KEY_REMARK = "remark"
         private const val KEY_MAX_OUTPUT = "max_output"

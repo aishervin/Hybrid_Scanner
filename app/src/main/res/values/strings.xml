@@ -4,24 +4,30 @@
     <string name="brand_name">SHΞN™</string>
     <string name="brand_splitter">SPLITTΞR</string>
     <string name="brand_subtitle">ADVANCED UNIQUE V2RAY MINER</string>
+
     <string name="tab_scanner">SPLITTER</string>
     <string name="tab_nodes">NODES</string>
     <string name="tab_settings">TUNING</string>
+
     <string name="vpn_warning">پروکسی دیگر خاموش باشد/VPN · Turn off other VPNs before Hybrid Scan</string>
     <string name="input_label">CONFIG/RAW (LEAVE EMPTY FOR DEFAULT POOL)</string>
     <string name="input_placeholder">Paste subscription links (http/https) or raw base64/URI configs here...</string>
     <string name="remark_label">REMARK</string>
-    <string name="max_output_label">MAX OUTPUT</string>
+    <string name="max_output_label">MAX CANDIDATES</string>
     <string name="allowed_protocols">ALLOWED PROTOCOLS</string>
     <string name="allowed_transports">ALLOWED TRANSPORTS</string>
-    <string name="btn_start">START</string>
-    <string name="btn_running">MINING…</string>
+
+    <string name="btn_start_auto">START AUTO PIPELINE</string>
+    <string name="btn_start">EXTRACT ONLY</string>
+    <string name="btn_running">RUNNING…</string>
+    <string name="btn_reset">RESET</string>
     <string name="btn_hybrid_scan">HYBRID SCAN — REAL PAYLOAD TEST</string>
-    <string name="btn_hybrid_again">HYBRID SCAN AGAIN</string>
+    <string name="btn_hybrid_again">RE-RUN HYBRID SCAN</string>
     <string name="btn_cancel">CANCEL SCAN</string>
     <string name="btn_copy">COPY TO CLIPBOARD</string>
     <string name="btn_download">DOWNLOAD .TXT</string>
     <string name="btn_clear">CLEAR</string>
+
     <string name="monitor_title">LIVE TERMINAL MONITOR</string>
     <string name="footer_badge">EXCLUSIVE ☬SHΞN™ MADE</string>
 </resources>

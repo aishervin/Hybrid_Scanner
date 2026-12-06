@@ -1,22 +1,25 @@
 package com.example.model
 
 import android.util.Base64
+import kotlinx.serialization.Serializable
 import org.json.JSONObject
 import java.net.URLEncoder
 import java.security.MessageDigest
 import kotlin.math.roundToInt
 
+@Serializable
 enum class NodeStatus(val label: String) {
     PENDING("pending"),
-    ALIVE("alive"),
+    ALIVE("ping ok"),
     VERIFIED("verified"),
     SLOW("slow"),
-    BRAINDEAD("braindead"),
+    BRAINDEAD("failed"),
     DEAD("dead"),
     UNVERIFIED("unverified"),
     ERROR("error")
 }
 
+@Serializable
 data class ProxyNode(
     val protocol: String,
     val name: String,
@@ -42,18 +45,25 @@ data class ProxyNode(
     val identity: String
         get() = uuid.ifEmpty { password }
 
-    val signature: String by lazy {
-        val payload = listOf(
-            protocol,
-            address.trim().lowercase().trimEnd('.'),
-            port.toString(),
-            identity,
-            params["method"].orEmpty()
-        ).joinToString("|")
-        val digest = MessageDigest.getInstance("SHA-256")
-            .digest(payload.toByteArray(Charsets.UTF_8))
-        digest.joinToString("") { "%02x".format(it) }.take(16)
-    }
+    @kotlinx.serialization.Transient
+    private var cachedSignature: String? = null
+
+    val signature: String
+        get() {
+            cachedSignature?.let { return it }
+            val payload = listOf(
+                protocol,
+                address.trim().lowercase().trimEnd('.'),
+                port.toString(),
+                identity,
+                params["method"].orEmpty()
+            ).joinToString("|")
+            val digest = MessageDigest.getInstance("SHA-256")
+                .digest(payload.toByteArray(Charsets.UTF_8))
+            val hex = digest.joinToString("") { "%02x".format(it) }.take(16)
+            cachedSignature = hex
+            return hex
+        }
 
     val security: String
         get() = (params["security"] ?: "none").lowercase()
@@ -81,6 +91,16 @@ data class ProxyNode(
             "$address:$port"
         }
 
+    val qualityScore: Double
+        get() {
+            if (status != NodeStatus.VERIFIED) return -1.0
+            val down = downloadKbps ?: 0.0
+            val up = uploadKbps ?: 0.0
+            val ping = (latencyMs ?: 2000.0).coerceAtLeast(10.0)
+            val jitter = jitterMs ?: 0.0
+            return (down * 2.0 + up) - (ping * 0.15) - (jitter * 0.1)
+        }
+
     fun exportUri(): String {
         if (raw.startsWith("vmess://", ignoreCase = true) ||
             raw.startsWith("vless://", ignoreCase = true) ||
@@ -92,7 +112,6 @@ data class ProxyNode(
         ) {
             return raw
         }
-
         return when (protocol) {
             "vmess" -> {
                 val obj = JSONObject().apply {
@@ -173,4 +192,5 @@ data class ProxyNode(
 }
 
 fun Double?.formatMs(): String = if (this == null) "—" else "${this.roundToInt()}ms"
+
 fun Double?.formatKbps(): String = if (this == null) "—" else "%.1fKB/s".format(this)

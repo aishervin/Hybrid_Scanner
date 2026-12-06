@@ -44,6 +44,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.AttachFile
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.Download
+import androidx.compose.material.icons.outlined.RestartAlt
 import androidx.compose.material.icons.outlined.Shield
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.VerifiedUser
@@ -56,14 +57,13 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -102,6 +102,7 @@ import com.example.ui.theme.GoldBright
 import com.example.ui.theme.GoldTint
 import com.example.ui.theme.InterFontFamily
 import com.example.ui.theme.JetBrainsMonoFamily
+import com.example.ui.theme.ObsidianBg
 import com.example.ui.theme.StatusBad
 import com.example.ui.theme.StatusBadBg
 import com.example.ui.theme.StatusGood
@@ -118,6 +119,7 @@ import com.example.ui.theme.TextPrimary
 
 private val NUMBER_REGEX = Regex("\\b\\d+(?:\\.\\d+)?(?:ms|KB|KB/s|%)?\\b")
 private val URL_REGEX = Regex("https?://[^\\s]+")
+private val CANDIDATE_PRESETS = listOf(250, 500, 1000, 2000)
 
 @Composable
 fun ScannerScreen(
@@ -126,11 +128,15 @@ fun ScannerScreen(
     onAttachFile: (String, String, Int) -> Unit,
     onRemarkChange: (String) -> Unit,
     onMaxOutputChange: (String) -> Unit,
+    onSelectMaxOutputPreset: (Int) -> Unit,
     onToggleProtocol: (String) -> Unit,
     onToggleTransport: (String) -> Unit,
+    onToggleAutoRunHybrid: (Boolean) -> Unit,
+    onToggleExportFormat: () -> Unit,
     onStartExtraction: () -> Unit,
     onStartHybridScan: () -> Unit,
     onCancelOperation: () -> Unit,
+    onResetSession: () -> Unit,
     onClearTerminal: () -> Unit,
     onSetResultMode: (ResultMode) -> Unit,
     onExportContent: (SubscriptionExporter.Format) -> String,
@@ -140,7 +146,6 @@ fun ScannerScreen(
 ) {
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
-    var exportBase64 by remember { mutableStateOf(false) }
 
     val openDocLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
@@ -161,7 +166,7 @@ fun ScannerScreen(
     ) { uri: Uri? ->
         if (uri != null) {
             runCatching {
-                val fmt = if (exportBase64) SubscriptionExporter.Format.BASE64 else SubscriptionExporter.Format.RAW
+                val fmt = if (uiState.exportBase64) SubscriptionExporter.Format.BASE64 else SubscriptionExporter.Format.RAW
                 val text = onExportContent(fmt) + "\n"
                 context.contentResolver.openOutputStream(uri)?.use { out ->
                     out.write(text.toByteArray(Charsets.UTF_8))
@@ -175,7 +180,7 @@ fun ScannerScreen(
     }
 
     val copyPayload: () -> Unit = {
-        val fmt = if (exportBase64) SubscriptionExporter.Format.BASE64 else SubscriptionExporter.Format.RAW
+        val fmt = if (uiState.exportBase64) SubscriptionExporter.Format.BASE64 else SubscriptionExporter.Format.RAW
         val text = onExportContent(fmt)
         if (text.isNotBlank()) {
             clipboard.setText(AnnotatedString(text))
@@ -200,7 +205,6 @@ fun ScannerScreen(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(20.dp)
     ) {
-        // Brand Header faithfully matching SHΞN™ SPLITTΞR screenshot
         Column(
             modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
             horizontalAlignment = Alignment.CenterHorizontally
@@ -264,16 +268,18 @@ fun ScannerScreen(
                         onPickFile = { openDocLauncher.launch(arrayOf("text/*", "application/json", "*/*")) },
                         onRemarkChange = onRemarkChange,
                         onMaxOutputChange = onMaxOutputChange,
+                        onSelectMaxOutputPreset = onSelectMaxOutputPreset,
                         onToggleProtocol = onToggleProtocol,
                         onToggleTransport = onToggleTransport,
+                        onToggleAutoRunHybrid = onToggleAutoRunHybrid,
                         onStartExtraction = onStartExtraction,
+                        onResetSession = onResetSession,
                         modifier = Modifier.weight(1f)
                     )
                     MonitorAndResultsPanel(
                         uiState = uiState,
                         isTablet = true,
-                        exportBase64 = exportBase64,
-                        onToggleExportFormat = { exportBase64 = !exportBase64 },
+                        onToggleExportFormat = onToggleExportFormat,
                         onStartHybridScan = onStartHybridScan,
                         onCancelOperation = onCancelOperation,
                         onClearTerminal = onClearTerminal,
@@ -295,15 +301,17 @@ fun ScannerScreen(
                         onPickFile = { openDocLauncher.launch(arrayOf("text/*", "application/json", "*/*")) },
                         onRemarkChange = onRemarkChange,
                         onMaxOutputChange = onMaxOutputChange,
+                        onSelectMaxOutputPreset = onSelectMaxOutputPreset,
                         onToggleProtocol = onToggleProtocol,
                         onToggleTransport = onToggleTransport,
-                        onStartExtraction = onStartExtraction
+                        onToggleAutoRunHybrid = onToggleAutoRunHybrid,
+                        onStartExtraction = onStartExtraction,
+                        onResetSession = onResetSession
                     )
                     MonitorAndResultsPanel(
                         uiState = uiState,
                         isTablet = false,
-                        exportBase64 = exportBase64,
-                        onToggleExportFormat = { exportBase64 = !exportBase64 },
+                        onToggleExportFormat = onToggleExportFormat,
                         onStartHybridScan = onStartHybridScan,
                         onCancelOperation = onCancelOperation,
                         onClearTerminal = onClearTerminal,
@@ -315,7 +323,6 @@ fun ScannerScreen(
             }
         }
 
-        // Centered EXCLUSIVE ☬SHΞN™ MADE pill footer
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -367,9 +374,12 @@ private fun ConfigPanel(
     onPickFile: () -> Unit,
     onRemarkChange: (String) -> Unit,
     onMaxOutputChange: (String) -> Unit,
+    onSelectMaxOutputPreset: (Int) -> Unit,
     onToggleProtocol: (String) -> Unit,
     onToggleTransport: (String) -> Unit,
+    onToggleAutoRunHybrid: (Boolean) -> Unit,
     onStartExtraction: () -> Unit,
+    onResetSession: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val fieldColors = OutlinedTextFieldDefaults.colors(
@@ -384,6 +394,36 @@ private fun ConfigPanel(
 
     GlassPanel(
         title = "SYSTEM CONFIGURATION",
+        headerAction = {
+            Surface(
+                shape = RoundedCornerShape(8.dp),
+                color = Color(0xFF090A0E),
+                border = BorderStroke(1.dp, StatusBad.copy(alpha = 0.4f)),
+                modifier = Modifier
+                    .clickable(onClick = onResetSession)
+                    .testTag("reset_session_button")
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.RestartAlt,
+                        contentDescription = "Reset session",
+                        tint = StatusBad,
+                        modifier = Modifier.size(13.dp)
+                    )
+                    Text(
+                        text = stringResource(R.string.btn_reset),
+                        fontFamily = JetBrainsMonoFamily,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 10.sp,
+                        color = StatusBad
+                    )
+                }
+            }
+        },
         modifier = modifier
     ) {
         Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
@@ -448,12 +488,12 @@ private fun ConfigPanel(
                     MaxOutputField(
                         value = uiState.maxOutputText,
                         onValueChange = onMaxOutputChange,
+                        onSelectPreset = onSelectMaxOutputPreset,
                         fieldColors = fieldColors,
-                        modifier = Modifier.weight(0.75f)
+                        modifier = Modifier.weight(0.95f)
                     )
                 }
             } else {
-                // Full-width stacked fields matching mobile screenshot
                 RemarkField(
                     value = uiState.remark,
                     onValueChange = onRemarkChange,
@@ -463,6 +503,7 @@ private fun ConfigPanel(
                 MaxOutputField(
                     value = uiState.maxOutputText,
                     onValueChange = onMaxOutputChange,
+                    onSelectPreset = onSelectMaxOutputPreset,
                     fieldColors = fieldColors,
                     modifier = Modifier.fillMaxWidth()
                 )
@@ -492,7 +533,47 @@ private fun ConfigPanel(
                 )
             }
 
-            Spacer(modifier = Modifier.height(2.dp))
+            // Automated pipeline switch
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = Color(0xFF0A0B0F),
+                border = BorderStroke(1.dp, if (uiState.autoRunHybrid) GoldBorder else SubtleBorder)
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                        Text(
+                            text = "AUTO HYBRID PIPELINE",
+                            fontFamily = JetBrainsMonoFamily,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 11.sp,
+                            color = if (uiState.autoRunHybrid) GoldBright else TextPrimary
+                        )
+                        Text(
+                            text = "Extract → TCP → Xray Ping → Real Payload automatically",
+                            fontSize = 11.sp,
+                            lineHeight = 15.sp,
+                            color = TextMuted
+                        )
+                    }
+                    Switch(
+                        checked = uiState.autoRunHybrid,
+                        onCheckedChange = onToggleAutoRunHybrid,
+                        enabled = !uiState.isBusy,
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = ObsidianBg,
+                            checkedTrackColor = GoldAccent,
+                            uncheckedThumbColor = TextMuted,
+                            uncheckedTrackColor = SurfaceInput
+                        )
+                    )
+                }
+            }
 
             OutlinedButton(
                 onClick = onStartExtraction,
@@ -500,7 +581,7 @@ private fun ConfigPanel(
                 shape = RoundedCornerShape(12.dp),
                 border = BorderStroke(1.5.dp, if (uiState.isBusy) SubtleBorder else GoldAccent),
                 colors = ButtonDefaults.outlinedButtonColors(
-                    containerColor = if (uiState.isExtracting) GoldTint else Color(0xFF0B0C10),
+                    containerColor = if (uiState.isBusy) GoldTint else Color(0xFF0B0C10),
                     contentColor = GoldBright,
                     disabledContentColor = TextDim
                 ),
@@ -511,11 +592,15 @@ private fun ConfigPanel(
                     .testTag("start_extract_button")
             ) {
                 Text(
-                    text = if (uiState.isExtracting) stringResource(R.string.btn_running) else stringResource(R.string.btn_start),
+                    text = when {
+                        uiState.isBusy -> stringResource(R.string.btn_running)
+                        uiState.autoRunHybrid -> stringResource(R.string.btn_start_auto)
+                        else -> stringResource(R.string.btn_start)
+                    },
                     fontFamily = InterFontFamily,
                     fontWeight = FontWeight.Black,
                     fontSize = 14.sp,
-                    letterSpacing = 1.5.sp
+                    letterSpacing = 1.4.sp
                 )
             }
         }
@@ -565,9 +650,11 @@ private fun RemarkField(
 private fun MaxOutputField(
     value: String,
     onValueChange: (String) -> Unit,
+    onSelectPreset: (Int) -> Unit,
     fieldColors: androidx.compose.material3.TextFieldColors,
     modifier: Modifier = Modifier
 ) {
+    val activeNum = value.toIntOrNull()
     Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(7.dp)) {
         FieldHeading(stringResource(R.string.max_output_label))
         OutlinedTextField(
@@ -586,6 +673,32 @@ private fun MaxOutputField(
                 .fillMaxWidth()
                 .testTag("max_output_input")
         )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            CANDIDATE_PRESETS.forEach { preset ->
+                val selected = activeNum == preset
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(if (selected) GoldTint else Color(0xFF0A0B0F))
+                        .border(1.dp, if (selected) GoldAccent else SubtleBorder, RoundedCornerShape(8.dp))
+                        .clickable { onSelectPreset(preset) }
+                        .padding(vertical = 6.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = preset.toString(),
+                        fontFamily = JetBrainsMonoFamily,
+                        fontWeight = if (selected) FontWeight.ExtraBold else FontWeight.Bold,
+                        fontSize = 10.sp,
+                        color = if (selected) GoldBright else TextMuted
+                    )
+                }
+            }
+        }
     }
 }
 
@@ -598,8 +711,6 @@ private fun <T> UniformThreeColumnGrid(
     tagPrefix: String,
     onToggle: (String) -> Unit
 ) {
-    // Recompute on every composition: a remember() cache here can keep the
-    // old selected flags after a toggle and make the pills look stuck.
     val rows = items.chunked(3)
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         rows.forEach { rowItems ->
@@ -636,7 +747,6 @@ private fun SelectableGridPill(
     val bg = if (selected) GoldTint else Color(0xFF0A0B0F)
     val border = if (selected) GoldAccent else Color(0x20FFFFFF)
     val fg = if (selected) GoldBright else Color(0xFF8D93A0)
-
     Box(
         modifier = modifier
             .height(42.dp)
@@ -664,7 +774,6 @@ private fun SelectableGridPill(
 private fun MonitorAndResultsPanel(
     uiState: ScannerUiState,
     isTablet: Boolean,
-    exportBase64: Boolean,
     onToggleExportFormat: () -> Unit,
     onStartHybridScan: () -> Unit,
     onCancelOperation: () -> Unit,
@@ -675,8 +784,6 @@ private fun MonitorAndResultsPanel(
     modifier: Modifier = Modifier
 ) {
     val listState = rememberLazyListState()
-    // Key on the newest entry id: logs are capped at 200, so watching the
-    // list size stops scrolling forever once the cap is reached.
     val newestLogId = uiState.logs.lastOrNull()?.id
     LaunchedEffect(newestLogId) {
         if (newestLogId != null && uiState.logs.isNotEmpty()) {
@@ -685,7 +792,7 @@ private fun MonitorAndResultsPanel(
     }
 
     val bumpScale by animateFloatAsState(
-        targetValue = if (uiState.activeCount > 0) 1f else 0.96f,
+        targetValue = if (uiState.activeCount > 0 || uiState.isHybridRunning) 1f else 0.96f,
         animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
         label = "scoreScale"
     )
@@ -724,13 +831,11 @@ private fun MonitorAndResultsPanel(
         },
         modifier = modifier
     ) {
-        // Inner Terminal Frame
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .background(SurfaceTerminal)
         ) {
-            // Mac bar + term status
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -738,9 +843,6 @@ private fun MonitorAndResultsPanel(
                     .padding(horizontal = 14.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                // Fixed-width traffic lights, then the status takes the
-                // remaining space, then a fixed live indicator. This keeps
-                // everything aligned no matter how long the status is.
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     modifier = Modifier.width(45.dp)
@@ -784,7 +886,6 @@ private fun MonitorAndResultsPanel(
                 }
             }
 
-            // 3-Stage Strip: TCP | PING | PAYLOAD
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -793,23 +894,22 @@ private fun MonitorAndResultsPanel(
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 StageChip(
-                    label = "TCP",
+                    label = "1. TCP",
                     progress = uiState.stages[PipelineStage.TCP] ?: StageProgress(PipelineStage.TCP),
                     modifier = Modifier.weight(1f)
                 )
                 StageChip(
-                    label = "PING",
+                    label = "2. PING",
                     progress = uiState.stages[PipelineStage.LATENCY] ?: StageProgress(PipelineStage.LATENCY),
                     modifier = Modifier.weight(1f)
                 )
                 StageChip(
-                    label = "PAYLOAD",
+                    label = "3. PAYLOAD",
                     progress = uiState.stages[PipelineStage.PAYLOAD] ?: StageProgress(PipelineStage.PAYLOAD),
                     modifier = Modifier.weight(1f)
                 )
             }
 
-            // Progress bar
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -824,7 +924,6 @@ private fun MonitorAndResultsPanel(
                 )
             }
 
-            // Terminal Console Logs
             LazyColumn(
                 state = listState,
                 modifier = Modifier
@@ -842,7 +941,6 @@ private fun MonitorAndResultsPanel(
 
         HorizontalDivider(color = GoldBorder.copy(alpha = 0.25f), thickness = 1.dp)
 
-        // Results & Hybrid Scan Section
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -857,9 +955,10 @@ private fun MonitorAndResultsPanel(
             ) {
                 Text(
                     text = when {
-                        uiState.isHybridRunning -> "REMAINING CANDIDATES"
-                        uiState.resultMode == ResultMode.VERIFIED -> "REAL PAYLOAD VERIFIED"
-                        else -> "EXTRACTED CONFIGS"
+                        uiState.isHybridRunning -> "REMAINING IN QUEUE"
+                        uiState.isExtracting -> "EXTRACTING CANDIDATES"
+                        uiState.resultMode == ResultMode.VERIFIED -> "VERIFIED WORKING"
+                        else -> "EXTRACTED CANDIDATES"
                     },
                     fontFamily = InterFontFamily,
                     fontWeight = FontWeight.Bold,
@@ -872,7 +971,7 @@ private fun MonitorAndResultsPanel(
                     shape = RoundedCornerShape(99.dp),
                     color = if (isVerified) StatusGoodBg else Color(0xFF0A0B0F),
                     border = BorderStroke(1.dp, if (isVerified) StatusGood.copy(alpha = 0.45f) else SubtleBorder),
-                    modifier = Modifier.clickable(enabled = uiState.verifiedUris.isNotEmpty() && uiState.extractedUris.isNotEmpty()) {
+                    modifier = Modifier.clickable(enabled = !uiState.isBusy && uiState.extractedUris.isNotEmpty()) {
                         onSetResultMode(if (isVerified) ResultMode.EXTRACTED else ResultMode.VERIFIED)
                     }
                 ) {
@@ -887,8 +986,6 @@ private fun MonitorAndResultsPanel(
                 }
             }
 
-            // Giant Gold Monospace Score. While scanning it counts DOWN from
-            // the initial extraction count as configs are eliminated.
             val displayCount = if (uiState.isHybridRunning) {
                 uiState.stats.remaining
             } else {
@@ -898,49 +995,50 @@ private fun MonitorAndResultsPanel(
                 text = displayCount.toString(),
                 style = TextStyle(
                     fontFamily = JetBrainsMonoFamily,
-                    fontWeight = FontWeight.Black,
-                    fontSize = 58.sp,
-                    brush = Brush.verticalGradient(listOf(GoldBright, GoldAccent))
+                    fontWeight = FontWeight.ExtraBold,
+                    fontSize = 54.sp,
+                    brush = Brush.verticalGradient(listOf(Color.White, GoldBright, GoldAccent))
                 ),
                 modifier = Modifier
                     .scale(bumpScale)
-                    .testTag("result_count_text")
+                    .testTag("results_count")
             )
 
-            // 2x2 Stats Grid on Phone / 4-across on Tablet
-            if (isTablet) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    MiniStatBox("PARSED", uiState.stats.total, false, Modifier.weight(1f))
-                    MiniStatBox("TCP", uiState.stats.tcpAlive, false, Modifier.weight(1f))
-                    MiniStatBox("FAST", uiState.stats.lowLatency, false, Modifier.weight(1f))
-                    MiniStatBox("VERIFIED", uiState.stats.verified, true, Modifier.weight(1f))
-                }
-            } else {
-                Column(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
+            val pingLabel = "PING <${uiState.scanConfig.latencyLimitMs.toInt()}ms"
+            if (uiState.showScanStats || uiState.isHybridRunning) {
+                if (isTablet) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        MiniStatBox("PARSED", uiState.stats.total, false, Modifier.weight(1f))
-                        MiniStatBox("TCP", uiState.stats.tcpAlive, false, Modifier.weight(1f))
-                    }
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        MiniStatBox("FAST", uiState.stats.lowLatency, false, Modifier.weight(1f))
+                        MiniStatBox("PARSED", uiState.stats.unique.takeIf { it > 0 } ?: uiState.stats.total, false, Modifier.weight(1f))
+                        MiniStatBox("TCP OK", uiState.stats.tcpAlive, false, Modifier.weight(1f))
+                        MiniStatBox(pingLabel, uiState.stats.lowLatency, false, Modifier.weight(1f))
                         MiniStatBox("VERIFIED", uiState.stats.verified, true, Modifier.weight(1f))
+                    }
+                } else {
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            MiniStatBox("PARSED", uiState.stats.unique.takeIf { it > 0 } ?: uiState.stats.total, false, Modifier.weight(1f))
+                            MiniStatBox("TCP OK", uiState.stats.tcpAlive, false, Modifier.weight(1f))
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            MiniStatBox(pingLabel, uiState.stats.lowLatency, false, Modifier.weight(1f))
+                            MiniStatBox("VERIFIED", uiState.stats.verified, true, Modifier.weight(1f))
+                        }
                     }
                 }
             }
 
-            // Subtle Centered VPN Notice matching screenshot
             Row(
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -957,7 +1055,6 @@ private fun MonitorAndResultsPanel(
                 )
             }
 
-            // Primary Hybrid Scan CTA
             val canRunHybrid = (uiState.extractedUris.isNotEmpty() || uiState.rawInput.isNotBlank()) && !uiState.isBusy
             val glowAlpha = if (uiState.isHybridRunning) {
                 val pulse = rememberInfiniteTransition(label = "hybrid")
@@ -997,7 +1094,7 @@ private fun MonitorAndResultsPanel(
                 Text(
                     text = when {
                         uiState.isHybridRunning -> "HYBRID SCAN RUNNING…"
-                        uiState.verifiedUris.isNotEmpty() -> stringResource(R.string.btn_hybrid_again)
+                        uiState.verifiedUris.isNotEmpty() || uiState.extractedUris.isNotEmpty() -> stringResource(R.string.btn_hybrid_again)
                         else -> stringResource(R.string.btn_hybrid_scan)
                     },
                     fontFamily = InterFontFamily,
@@ -1034,7 +1131,6 @@ private fun MonitorAndResultsPanel(
                 }
             }
 
-            // Stacked Full-Width Copy & Download Buttons matching screenshot
             val hasData = uiState.activeCount > 0
             Column(
                 modifier = Modifier.fillMaxWidth(),
@@ -1095,7 +1191,6 @@ private fun MonitorAndResultsPanel(
                 }
             }
 
-            // Discreet export format switcher pill
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -1115,7 +1210,7 @@ private fun MonitorAndResultsPanel(
                         .testTag("export_format_toggle")
                 ) {
                     Text(
-                        text = if (exportBase64) "BASE64 SUB" else "RAW URI LIST",
+                        text = if (uiState.exportBase64) "BASE64 SUB" else "RAW URI LIST",
                         fontFamily = JetBrainsMonoFamily,
                         fontWeight = FontWeight.Bold,
                         fontSize = 10.sp,
@@ -1147,19 +1242,15 @@ private fun StageChip(
         StageState.ACTIVE -> Triple(GoldAccent, GoldAccent, GoldTint)
         StageState.DONE -> Triple(StatusGood.copy(alpha = 0.45f), StatusGood, StatusGoodBg)
     }
-    // Pulsing border on the running stage so it visibly feels "active".
     val pulse by rememberInfiniteTransition(label = "stagePulse").animateFloat(
         initialValue = 0.25f,
         targetValue = 1f,
         animationSpec = infiniteRepeatable(tween(650), RepeatMode.Reverse),
         label = "stagePulseAlpha"
     )
-    val borderColor = if (progress.state == StageState.ACTIVE) {
-        GoldAccent.copy(alpha = pulse)
-    } else {
-        border
-    }
+    val borderColor = if (progress.state == StageState.ACTIVE) GoldAccent.copy(alpha = pulse) else border
     val borderWidth = if (progress.state == StageState.ACTIVE) 1.5.dp else 1.dp
+
     val countText = when {
         progress.state == StageState.IDLE -> "—"
         progress.state == StageState.DONE -> "${progress.done}"
@@ -1201,86 +1292,15 @@ private fun StageChip(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(2.dp)
-                .background(Color.Transparent)
+                .background(Color(0xFF101218))
         ) {
             Box(
                 modifier = Modifier
                     .fillMaxWidth(progress.percent)
                     .height(2.dp)
-                    .background(if (progress.state == StageState.DONE) StatusGood else GoldAccent)
+                    .background(fg)
             )
         }
-    }
-}
-
-@Composable
-private fun TerminalLogRow(entry: TerminalLogEntry) {
-    val (badgeBg, badgeFg) = when (entry.level) {
-        LogLevel.INFO -> StatusInfoBg to StatusInfo
-        LogLevel.SCAN -> GoldTint to GoldAccent
-        LogLevel.OK -> StatusGoodBg to StatusGood
-        LogLevel.ERROR -> StatusBadBg to StatusBad
-    }
-
-    val styledMessage = remember(entry.message) {
-        buildAnnotatedString {
-            append(entry.message)
-            NUMBER_REGEX.findAll(entry.message).forEach { m ->
-                addStyle(
-                    SpanStyle(color = Color(0xFFE5C07B), fontWeight = FontWeight.Bold),
-                    m.range.first,
-                    m.range.last + 1
-                )
-            }
-            URL_REGEX.findAll(entry.message).forEach { m ->
-                addStyle(
-                    SpanStyle(color = Color(0xFF56B6C2)),
-                    m.range.first,
-                    m.range.last + 1
-                )
-            }
-        }
-    }
-
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.Top,
-        horizontalArrangement = Arrangement.spacedBy(8.dp)
-    ) {
-        Text(
-            text = "[${entry.timestamp}]",
-            fontFamily = JetBrainsMonoFamily,
-            fontSize = 10.sp,
-            color = TextDim,
-            maxLines = 1,
-            modifier = Modifier.padding(top = 2.dp)
-        )
-        Box(
-            modifier = Modifier
-                .width(56.dp)
-                .clip(RoundedCornerShape(5.dp))
-                .background(badgeBg)
-                .border(1.dp, badgeFg.copy(alpha = 0.4f), RoundedCornerShape(5.dp))
-                .padding(vertical = 2.dp),
-            contentAlignment = Alignment.Center
-        ) {
-            Text(
-                text = entry.level.badge,
-                fontFamily = JetBrainsMonoFamily,
-                fontWeight = FontWeight.ExtraBold,
-                fontSize = 9.sp,
-                color = badgeFg,
-                maxLines = 1
-            )
-        }
-        Text(
-            text = styledMessage,
-            fontFamily = JetBrainsMonoFamily,
-            fontSize = 11.sp,
-            lineHeight = 16.sp,
-            color = Color(0xFFABB2BF),
-            modifier = Modifier.weight(1f)
-        )
     }
 }
 
@@ -1294,25 +1314,92 @@ private fun MiniStatBox(
     Column(
         modifier = modifier
             .clip(RoundedCornerShape(10.dp))
-            .background(Color(0xFF0A0B0F))
-            .border(1.dp, if (accent) GoldBorder else SubtleBorder, RoundedCornerShape(10.dp))
-            .padding(vertical = 10.dp, horizontal = 8.dp),
+            .background(if (accent) StatusGoodBg else Color(0xFF0A0B0F))
+            .border(
+                1.dp,
+                if (accent) StatusGood.copy(alpha = 0.45f) else SubtleBorder,
+                RoundedCornerShape(10.dp)
+            )
+            .padding(horizontal = 8.dp, vertical = 8.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
         Text(
             text = label,
             fontFamily = JetBrainsMonoFamily,
-            fontSize = 10.sp,
-            letterSpacing = 0.6.sp,
-            color = TextMuted
+            fontSize = 8.sp,
+            color = if (accent) StatusGood else TextMuted,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
         )
-        Spacer(modifier = Modifier.height(3.dp))
         Text(
             text = value.toString(),
             fontFamily = JetBrainsMonoFamily,
             fontWeight = FontWeight.ExtraBold,
-            fontSize = 16.sp,
-            color = if (accent) GoldAccent else TextPrimary
+            fontSize = 14.sp,
+            color = if (accent) StatusGood else TextPrimary
+        )
+    }
+}
+
+@Composable
+private fun TerminalLogRow(entry: TerminalLogEntry) {
+    val (badgeBg, badgeFg, msgColor) = when (entry.level) {
+        LogLevel.INFO -> Triple(StatusInfoBg, StatusInfo, Color(0xFFA0A7B4))
+        LogLevel.SCAN -> Triple(GoldTint, GoldBright, Color(0xFFECE2BE))
+        LogLevel.OK -> Triple(StatusGoodBg, StatusGood, Color(0xFFD6F5E0))
+        LogLevel.ERROR -> Triple(StatusBadBg, StatusBad, Color(0xFFFCA5A5))
+    }
+
+    val styledMessage = buildAnnotatedString {
+        append(entry.message)
+        NUMBER_REGEX.findAll(entry.message).forEach { m ->
+            addStyle(
+                SpanStyle(color = GoldBright, fontWeight = FontWeight.Bold),
+                m.range.first,
+                m.range.last + 1
+            )
+        }
+        URL_REGEX.findAll(entry.message).forEach { m ->
+            addStyle(
+                SpanStyle(color = StatusInfo),
+                m.range.first,
+                m.range.last + 1
+            )
+        }
+    }
+
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.Top,
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        Text(
+            text = "[${entry.timestamp}]",
+            fontFamily = JetBrainsMonoFamily,
+            fontSize = 10.sp,
+            color = TextDim
+        )
+        Box(
+            modifier = Modifier
+                .clip(RoundedCornerShape(4.dp))
+                .background(badgeBg)
+                .padding(horizontal = 5.dp, vertical = 1.dp)
+        ) {
+            Text(
+                text = entry.level.badge,
+                fontFamily = JetBrainsMonoFamily,
+                fontWeight = FontWeight.Bold,
+                fontSize = 9.sp,
+                color = badgeFg
+            )
+        }
+        Text(
+            text = styledMessage,
+            fontFamily = JetBrainsMonoFamily,
+            fontSize = 11.sp,
+            lineHeight = 16.sp,
+            color = msgColor,
+            modifier = Modifier.weight(1f)
         )
     }
 }

@@ -2,7 +2,11 @@ package com.example.ui.screens
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ScrollState
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -10,10 +14,14 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -30,6 +38,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.TextStyle
@@ -38,27 +47,38 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.model.ScanConfig
+import com.example.model.ScanPreset
+import com.example.ui.components.EngineBadge
 import com.example.ui.components.GlassPanel
 import com.example.ui.theme.GoldAccent
 import com.example.ui.theme.GoldBorder
+import com.example.ui.theme.GoldBright
 import com.example.ui.theme.GoldTint
 import com.example.ui.theme.JetBrainsMonoFamily
 import com.example.ui.theme.ObsidianBg
+import com.example.ui.theme.StatusInfo
+import com.example.ui.theme.StatusInfoBg
 import com.example.ui.theme.SubtleBorder
 import com.example.ui.theme.SurfaceInput
+import com.example.ui.theme.TextDim
 import com.example.ui.theme.TextMuted
 import com.example.ui.theme.TextPrimary
 
 @Composable
 fun SettingsScreen(
     config: ScanConfig,
+    autoRunHybrid: Boolean,
     xrayReady: Boolean,
     xrayVersion: String,
+    xrayMajorVersion: Int,
     onUpdateConfig: (ScanConfig) -> Unit,
+    onToggleAutoRunHybrid: (Boolean) -> Unit,
     onResetDefaults: () -> Unit,
     scrollState: ScrollState,
     modifier: Modifier = Modifier
 ) {
+    val activePreset = remember(config) { config.detectPreset() }
+
     Column(
         modifier = modifier
             .fillMaxSize()
@@ -66,108 +86,177 @@ fun SettingsScreen(
             .padding(horizontal = 16.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
+        // Card 1: Mode Selector (HYBRID vs STRICT) + Automation
         GlassPanel(
-            title = "Pipeline Tuning",
+            title = "Scan Profile & Automation",
             headerAction = {
-                com.example.ui.components.EngineBadge(xrayReady = xrayReady, version = xrayVersion)
+                EngineBadge(xrayReady = xrayReady, version = xrayVersion)
             }
         ) {
-            Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
-                Text(
-                    text = "PRESETS",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = TextMuted
-                )
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "SELECT SCAN MODE",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = TextMuted
+                    )
+                    if (activePreset == ScanPreset.CUSTOM) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(99.dp))
+                                .background(StatusInfoBg)
+                                .padding(horizontal = 10.dp, vertical = 3.dp)
+                        ) {
+                            Text(
+                                text = "CUSTOM TUNING",
+                                fontFamily = JetBrainsMonoFamily,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 9.sp,
+                                color = StatusInfo
+                            )
+                        }
+                    }
+                }
+
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    OutlinedButton(
+                    PresetSelectorCard(
+                        title = "HYBRID",
+                        badge = "≤ 5000ms",
+                        description = "Fast broad scan · 160 threads · 32KB DL / 16KB UL",
+                        selected = activePreset == ScanPreset.HYBRID,
                         onClick = {
+                            val p = ScanConfig.hybridPreset()
                             onUpdateConfig(
                                 config.copy(
-                                    maxConcurrency = 120,
-                                    tcpTimeoutSec = 1.5,
-                                    httpTimeoutSec = 5.0,
-                                    latencyLimitMs = 5000.0,
-                                    latencySamples = 1,
-                                    downloadBytes = 32768,
-                                    uploadBytes = 16384,
-                                    minDownloadBytes = 16384,
-                                    minUploadBytes = 8192
+                                    maxConcurrency = p.maxConcurrency,
+                                    tcpTimeoutSec = p.tcpTimeoutSec,
+                                    httpTimeoutSec = p.httpTimeoutSec,
+                                    latencyLimitMs = p.latencyLimitMs,
+                                    jitterLimitMs = p.jitterLimitMs,
+                                    latencySamples = p.latencySamples,
+                                    downloadBytes = p.downloadBytes,
+                                    uploadBytes = p.uploadBytes,
+                                    minDownloadBytes = p.minDownloadBytes,
+                                    minUploadBytes = p.minUploadBytes,
+                                    minThroughputKbps = p.minThroughputKbps,
+                                    xrayStartTimeoutSec = p.xrayStartTimeoutSec
                                 )
                             )
                         },
-                        shape = RoundedCornerShape(12.dp),
-                        border = BorderStroke(1.dp, GoldAccent),
-                        colors = ButtonDefaults.outlinedButtonColors(
-                            containerColor = GoldTint,
-                            contentColor = GoldAccent
-                        ),
-                        modifier = Modifier.weight(1f).minimumInteractiveComponentSize()
-                    ) {
-                        Text("HYBRID (5000ms)", fontFamily = JetBrainsMonoFamily, fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                    }
+                        modifier = Modifier.weight(1f).testTag("preset_hybrid_button")
+                    )
 
-                    OutlinedButton(
+                    PresetSelectorCard(
+                        title = "STRICT",
+                        badge = "≤ 600ms",
+                        description = "High quality · 2 ping samples · 64KB DL / 32KB UL",
+                        selected = activePreset == ScanPreset.STRICT,
                         onClick = {
+                            val p = ScanConfig.strictPreset()
                             onUpdateConfig(
                                 config.copy(
-                                    maxConcurrency = 80,
-                                    tcpTimeoutSec = 3.0,
-                                    httpTimeoutSec = 9.0,
-                                    latencyLimitMs = 500.0,
-                                    latencySamples = 2,
-                                    downloadBytes = 65536,
-                                    uploadBytes = 32768,
-                                    minDownloadBytes = 32768,
-                                    minUploadBytes = 16384
+                                    maxConcurrency = p.maxConcurrency,
+                                    tcpTimeoutSec = p.tcpTimeoutSec,
+                                    httpTimeoutSec = p.httpTimeoutSec,
+                                    latencyLimitMs = p.latencyLimitMs,
+                                    jitterLimitMs = p.jitterLimitMs,
+                                    latencySamples = p.latencySamples,
+                                    downloadBytes = p.downloadBytes,
+                                    uploadBytes = p.uploadBytes,
+                                    minDownloadBytes = p.minDownloadBytes,
+                                    minUploadBytes = p.minUploadBytes,
+                                    minThroughputKbps = p.minThroughputKbps,
+                                    xrayStartTimeoutSec = p.xrayStartTimeoutSec
                                 )
                             )
                         },
-                        shape = RoundedCornerShape(12.dp),
-                        border = BorderStroke(1.dp, GoldBorder),
-                        colors = ButtonDefaults.outlinedButtonColors(
-                            containerColor = SurfaceInput,
-                            contentColor = TextPrimary
-                        ),
-                        modifier = Modifier.weight(1f).minimumInteractiveComponentSize()
-                    ) {
-                        Text("STRICT (500ms)", fontFamily = JetBrainsMonoFamily, fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                    }
+                        modifier = Modifier.weight(1f).testTag("preset_strict_button")
+                    )
                 }
 
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(SurfaceInput)
+                        .border(1.dp, SubtleBorder, RoundedCornerShape(12.dp))
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+                        Text(
+                            text = "Auto-Run Hybrid Verification",
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = TextPrimary
+                        )
+                        Text(
+                            text = "Automatically run TCP → Xray Ping → Payload test right after extraction finishes",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TextMuted
+                        )
+                    }
+                    Switch(
+                        checked = autoRunHybrid,
+                        onCheckedChange = onToggleAutoRunHybrid,
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = ObsidianBg,
+                            checkedTrackColor = GoldAccent,
+                            uncheckedThumbColor = TextMuted,
+                            uncheckedTrackColor = SurfaceInput
+                        )
+                    )
+                }
+            }
+        }
+
+        // Card 2: Speed & Timeouts
+        GlassPanel(title = "Speed & Timeouts") {
+            Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     TuningNumberField(
-                        label = "CONCURRENCY",
+                        label = "PARALLEL WORKERS",
+                        helper = "Concurrent sockets (10–256)",
                         value = config.maxConcurrency.toString(),
                         onValueChange = { v ->
-                            v.toIntOrNull()?.let { onUpdateConfig(config.copy(maxConcurrency = it.coerceIn(1, 256))) }
+                            v.toIntOrNull()?.let { onUpdateConfig(config.copy(maxConcurrency = it.coerceIn(10, 256))) }
                         },
                         modifier = Modifier.weight(1f).testTag("setting_concurrency")
                     )
                     TuningNumberField(
-                        label = "MAX PING (MS)",
-                        value = config.latencyLimitMs.toInt().toString(),
+                        label = "TCP TIMEOUT (SEC)",
+                        helper = "Wait for open port (0.5–15s)",
+                        value = config.tcpTimeoutSec.toString(),
+                        isDecimal = true,
                         onValueChange = { v ->
-                            v.toDoubleOrNull()?.let { onUpdateConfig(config.copy(latencyLimitMs = it.coerceIn(50.0, 15000.0))) }
+                            v.toDoubleOrNull()?.let { onUpdateConfig(config.copy(tcpTimeoutSec = it.coerceIn(0.5, 15.0))) }
                         },
-                        modifier = Modifier.weight(1f).testTag("setting_latency")
+                        modifier = Modifier.weight(1f)
                     )
                 }
 
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     TuningNumberField(
-                        label = "TCP TIMEOUT (S)",
-                        value = config.tcpTimeoutSec.toString(),
+                        label = "HTTP TIMEOUT (SEC)",
+                        helper = "Max wait for payload test",
+                        value = config.httpTimeoutSec.toString(),
                         isDecimal = true,
                         onValueChange = { v ->
-                            v.toDoubleOrNull()?.let { onUpdateConfig(config.copy(tcpTimeoutSec = it.coerceIn(0.5, 20.0))) }
+                            v.toDoubleOrNull()?.let { onUpdateConfig(config.copy(httpTimeoutSec = it.coerceIn(2.0, 20.0))) }
                         },
                         modifier = Modifier.weight(1f)
                     )
                     TuningNumberField(
                         label = "PING SAMPLES",
+                        helper = "Requests per node (1–5)",
                         value = config.latencySamples.toString(),
                         onValueChange = { v ->
                             v.toIntOrNull()?.let { onUpdateConfig(config.copy(latencySamples = it.coerceIn(1, 5))) }
@@ -175,21 +264,28 @@ fun SettingsScreen(
                         modifier = Modifier.weight(1f)
                     )
                 }
+            }
+        }
 
+        // Card 3: Quality Thresholds (Ping + Real Traffic in KB)
+        GlassPanel(title = "Quality Thresholds") {
+            Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     TuningNumberField(
-                        label = "DOWN BYTES",
-                        value = config.downloadBytes.toString(),
+                        label = "MAX PING (MS)",
+                        helper = "Drop slower proxies",
+                        value = config.latencyLimitMs.toInt().toString(),
                         onValueChange = { v ->
-                            v.toIntOrNull()?.let { onUpdateConfig(config.copy(downloadBytes = it.coerceIn(4096, 1048576))) }
+                            v.toDoubleOrNull()?.let { onUpdateConfig(config.copy(latencyLimitMs = it.coerceIn(100.0, 15000.0))) }
                         },
-                        modifier = Modifier.weight(1f)
+                        modifier = Modifier.weight(1f).testTag("setting_latency")
                     )
                     TuningNumberField(
-                        label = "UP BYTES",
-                        value = config.uploadBytes.toString(),
+                        label = "MAX JITTER (MS)",
+                        helper = "Ping variance tolerance",
+                        value = config.jitterLimitMs.toInt().toString(),
                         onValueChange = { v ->
-                            v.toIntOrNull()?.let { onUpdateConfig(config.copy(uploadBytes = it.coerceIn(2048, 524288))) }
+                            v.toDoubleOrNull()?.let { onUpdateConfig(config.copy(jitterLimitMs = it.coerceIn(20.0, 3000.0))) }
                         },
                         modifier = Modifier.weight(1f)
                     )
@@ -197,32 +293,82 @@ fun SettingsScreen(
 
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     TuningNumberField(
-                        label = "MIN DOWN (B)",
-                        value = config.minDownloadBytes.toString(),
+                        label = "DOWNLOAD TEST (KB)",
+                        helper = "Test payload size to fetch",
+                        value = (config.downloadBytes / 1024).coerceAtLeast(1).toString(),
                         onValueChange = { v ->
-                            v.toIntOrNull()?.let { onUpdateConfig(config.copy(minDownloadBytes = it.coerceIn(1024, 1048576))) }
+                            v.toIntOrNull()?.let { kb ->
+                                val bytes = (kb.coerceIn(4, 1024)) * 1024
+                                onUpdateConfig(config.copy(downloadBytes = bytes))
+                            }
                         },
                         modifier = Modifier.weight(1f)
                     )
                     TuningNumberField(
-                        label = "MIN UP (B)",
-                        value = config.minUploadBytes.toString(),
+                        label = "UPLOAD TEST (KB)",
+                        helper = "Test payload size to send",
+                        value = (config.uploadBytes / 1024).coerceAtLeast(1).toString(),
                         onValueChange = { v ->
-                            v.toIntOrNull()?.let { onUpdateConfig(config.copy(minUploadBytes = it.coerceIn(1024, 524288))) }
+                            v.toIntOrNull()?.let { kb ->
+                                val bytes = (kb.coerceIn(2, 512)) * 1024
+                                onUpdateConfig(config.copy(uploadBytes = bytes))
+                            }
                         },
                         modifier = Modifier.weight(1f)
                     )
                 }
+
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    TuningNumberField(
+                        label = "MIN PASS DL (KB)",
+                        helper = "Required download bytes",
+                        value = (config.minDownloadBytes / 1024).coerceAtLeast(1).toString(),
+                        onValueChange = { v ->
+                            v.toIntOrNull()?.let { kb ->
+                                val bytes = (kb.coerceIn(1, 1024)) * 1024
+                                onUpdateConfig(config.copy(minDownloadBytes = bytes))
+                            }
+                        },
+                        modifier = Modifier.weight(1f)
+                    )
+                    TuningNumberField(
+                        label = "MIN PASS UL (KB)",
+                        helper = "Required upload bytes",
+                        value = (config.minUploadBytes / 1024).coerceAtLeast(1).toString(),
+                        onValueChange = { v ->
+                            v.toIntOrNull()?.let { kb ->
+                                val bytes = (kb.coerceIn(1, 512)) * 1024
+                                onUpdateConfig(config.copy(minUploadBytes = bytes))
+                            }
+                        },
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+
+                TuningNumberField(
+                    label = "MIN DOWNLOAD SPEED (KB/S)",
+                    helper = "Nodes slower than this KB/s are marked failed",
+                    value = config.minThroughputKbps.toString(),
+                    isDecimal = true,
+                    onValueChange = { v ->
+                        v.toDoubleOrNull()?.let { onUpdateConfig(config.copy(minThroughputKbps = it.coerceIn(0.5, 5000.0))) }
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                )
 
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Column(modifier = Modifier.weight(1f)) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
                         Text("TLS Allow Insecure", style = MaterialTheme.typography.bodyMedium, color = TextPrimary)
                         Text(
-                            "Permits legacy self-signed certs on older Xray cores",
+                            text = if (xrayMajorVersion >= 26) {
+                                "Xray v$xrayMajorVersion enforces valid TLS certs automatically (legacy flag ignored by core)"
+                            } else {
+                                "Permits self-signed TLS certs on older Xray cores"
+                            },
                             style = MaterialTheme.typography.bodySmall,
                             color = TextMuted
                         )
@@ -241,15 +387,27 @@ fun SettingsScreen(
             }
         }
 
-        GlassPanel(title = "Payload Probe Endpoints") {
+        // Card 4: Probe Endpoints & Reset
+        GlassPanel(title = "Probe Endpoints") {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 TuningTextField(
-                    label = "DOWNLOAD ENDPOINT",
+                    label = "PING PROBE URL",
+                    helper = "Must return a non-empty HTTP response body through the proxy",
+                    value = config.testUrls.firstOrNull() ?: "http://www.cloudflare.com/robots.txt",
+                    onValueChange = { url ->
+                        val rest = config.testUrls.drop(1)
+                        onUpdateConfig(config.copy(testUrls = listOf(url) + rest))
+                    }
+                )
+                TuningTextField(
+                    label = "DOWNLOAD PROBE ENDPOINT",
+                    helper = "Receives ?bytes=N for Stage 3 download check",
                     value = config.downloadUrl,
                     onValueChange = { onUpdateConfig(config.copy(downloadUrl = it)) }
                 )
                 TuningTextField(
-                    label = "UPLOAD ENDPOINT",
+                    label = "UPLOAD PROBE ENDPOINT",
+                    helper = "Receives POST payload for Stage 3 upload check",
                     value = config.uploadUrl,
                     onValueChange = { onUpdateConfig(config.copy(uploadUrl = it)) }
                 )
@@ -262,9 +420,17 @@ fun SettingsScreen(
                         containerColor = SurfaceInput,
                         contentColor = TextPrimary
                     ),
-                    modifier = Modifier.fillMaxWidth().minimumInteractiveComponentSize().testTag("reset_defaults_button")
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .minimumInteractiveComponentSize()
+                        .testTag("reset_defaults_button")
                 ) {
-                    Text("RESET TO DEFAULTS", fontFamily = JetBrainsMonoFamily, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                    Text(
+                        text = "RESET TUNING TO DEFAULTS",
+                        fontFamily = JetBrainsMonoFamily,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 12.sp
+                    )
                 }
             }
         }
@@ -272,23 +438,83 @@ fun SettingsScreen(
 }
 
 @Composable
+private fun PresetSelectorCard(
+    title: String,
+    badge: String,
+    description: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Column(
+        modifier = modifier
+            .clip(RoundedCornerShape(14.dp))
+            .background(if (selected) GoldTint else SurfaceInput)
+            .border(
+                width = if (selected) 1.5.dp else 1.dp,
+                color = if (selected) GoldAccent else SubtleBorder,
+                shape = RoundedCornerShape(14.dp)
+            )
+            .clickable(onClick = onClick)
+            .padding(12.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = title,
+                fontFamily = JetBrainsMonoFamily,
+                fontWeight = FontWeight.ExtraBold,
+                fontSize = 13.sp,
+                color = if (selected) GoldBright else TextPrimary
+            )
+            if (selected) {
+                Icon(
+                    imageVector = Icons.Rounded.CheckCircle,
+                    contentDescription = "Selected",
+                    tint = GoldBright,
+                    modifier = Modifier.size(16.dp)
+                )
+            }
+        }
+        Text(
+            text = badge,
+            fontFamily = JetBrainsMonoFamily,
+            fontWeight = FontWeight.Bold,
+            fontSize = 10.sp,
+            color = if (selected) GoldAccent else TextDim
+        )
+        Text(
+            text = description,
+            fontSize = 11.sp,
+            lineHeight = 15.sp,
+            color = if (selected) TextPrimary else TextMuted
+        )
+    }
+}
+
+@Composable
 private fun TuningNumberField(
     label: String,
+    helper: String,
     value: String,
     onValueChange: (String) -> Unit,
     modifier: Modifier = Modifier,
     isDecimal: Boolean = false
 ) {
-    // Keep the raw text locally so deleting a digit doesn't instantly snap
-    // back to the old value while the user is typing. Only sync from the
-    // external config when the field is not focused (presets / reset).
     var text by remember { mutableStateOf(value) }
     var focused by remember { mutableStateOf(false) }
+
     LaunchedEffect(value, focused) {
         if (!focused) text = value
     }
-    Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(5.dp)) {
-        Text(text = label, style = MaterialTheme.typography.labelSmall, color = TextMuted)
+
+    Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text(text = label, style = MaterialTheme.typography.labelSmall, color = TextPrimary)
+        Text(text = helper, fontSize = 10.sp, lineHeight = 13.sp, color = TextDim)
         OutlinedTextField(
             value = text,
             onValueChange = {
@@ -317,16 +543,20 @@ private fun TuningNumberField(
 @Composable
 private fun TuningTextField(
     label: String,
+    helper: String,
     value: String,
     onValueChange: (String) -> Unit
 ) {
     var text by remember { mutableStateOf(value) }
     var focused by remember { mutableStateOf(false) }
+
     LaunchedEffect(value, focused) {
         if (!focused) text = value
     }
-    Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
-        Text(text = label, style = MaterialTheme.typography.labelSmall, color = TextMuted)
+
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text(text = label, style = MaterialTheme.typography.labelSmall, color = TextPrimary)
+        Text(text = helper, fontSize = 10.sp, lineHeight = 13.sp, color = TextDim)
         OutlinedTextField(
             value = text,
             onValueChange = {
