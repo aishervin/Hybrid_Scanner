@@ -12,8 +12,10 @@ android {
         applicationId = "com.aistudio.hybridscanner.kxmpzq"
         minSdk = 24
         targetSdk = 36
-        versionCode = 1
-        versionName = "1.0.0"
+        // Supplied by the release workflow. Incrementing versionCode on every
+        // build lets Android treat new APKs as updates of the same signed app.
+        versionCode = System.getenv("VERSION_CODE")?.toIntOrNull() ?: 1
+        versionName = System.getenv("VERSION_NAME")?.takeIf { it.isNotBlank() } ?: "1.0.0"
     }
 
     signingConfigs {

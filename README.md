@@ -32,6 +32,28 @@
 
 </div>
 
+## Release signing (one-time setup)
+
+The release workflow keeps **one permanent signing key** so every new APK is
+installed as an update of the previous one:
+
+1. Add a repository secret named `GH_PAT` containing a token with
+   **Secrets: write** permission (classic PAT: `repo` scope; fine-grained PAT:
+   repository access + *Secrets: Read and write*).
+2. Run the **Build & Release Signed Android APK** workflow once. On that first
+   run it generates a 2048-bit RSA keystore with random passwords and stores
+   `KEYSTORE_BASE64`, `KEYSTORE_PASSWORD`, `KEY_PASSWORD` and `KEY_ALIAS` as
+   repository secrets automatically.
+3. All later runs read those secrets and sign with the **same** key. Never
+   delete/rotate those four secrets, otherwise users will need to uninstall
+   before updating.
+
+If `GH_PAT` is absent the workflow still builds, but with a throwaway key and
+a warning — updates will not work until the PAT is added.
+
+`versionCode` is taken from the workflow run number and `versionName` from the
+release tag, so each release is a proper update.
+
 <div align="center">
   <strong>☬ Exclusive SHΞN™ Made</strong>
 </div>

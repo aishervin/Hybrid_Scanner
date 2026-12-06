@@ -598,7 +598,9 @@ private fun <T> UniformThreeColumnGrid(
     tagPrefix: String,
     onToggle: (String) -> Unit
 ) {
-    val rows = remember(items) { items.chunked(3) }
+    // Recompute on every composition: a remember() cache here can keep the
+    // old selected flags after a toggle and make the pills look stuck.
+    val rows = items.chunked(3)
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         rows.forEach { rowItems ->
             Row(
@@ -673,8 +675,11 @@ private fun MonitorAndResultsPanel(
     modifier: Modifier = Modifier
 ) {
     val listState = rememberLazyListState()
-    LaunchedEffect(uiState.logs.size) {
-        if (uiState.logs.isNotEmpty()) {
+    // Key on the newest entry id: logs are capped at 200, so watching the
+    // list size stops scrolling forever once the cap is reached.
+    val newestLogId = uiState.logs.lastOrNull()?.id
+    LaunchedEffect(newestLogId) {
+        if (newestLogId != null && uiState.logs.isNotEmpty()) {
             listState.scrollToItem(uiState.logs.lastIndex)
         }
     }

@@ -11,41 +11,74 @@ class ConfigPreferences(private val context: Context) {
     private val prefs = context.getSharedPreferences("subguard_prefs", Context.MODE_PRIVATE)
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
 
-    fun loadScanConfig(): ScanConfig {
-        val raw = prefs.getString(KEY_SCAN_CONFIG, null) ?: return ScanConfig()
-        return runCatching { json.decodeFromString<ScanConfig>(raw) }.getOrDefault(ScanConfig())
+    /**
+     * Reads one atomic snapshot. Falls back to the legacy individual keys so
+     * existing installations keep their settings after the upgrade.
+     */
+    fun loadSession(): PersistedSession {
+        val raw = prefs.getString(KEY_SESSION, null)
+        if (raw != null) {
+            return runCatching { json.decodeFromString<PersistedSession>(raw) }
+                .getOrDefault(PersistedSession())
+        }
+        return PersistedSession(
+            remark = prefs.getString(KEY_REMARK, DefaultSources.DEFAULT_REMARK)
+                ?: DefaultSources.DEFAULT_REMARK,
+            maxOutput = prefs.getInt(KEY_MAX_OUTPUT, DefaultSources.DEFAULT_MAX_OUTPUT),
+            selectedProtocols = prefs.getStringSet(KEY_PROTOCOLS, setOf("vless"))?.toList()
+                ?: listOf("vless"),
+            selectedTransports = prefs.getStringSet(
+                KEY_TRANSPORTS,
+                setOf("ws", "grpc", "tcp", "tls")
+            )?.toList() ?: listOf("ws", "grpc", "tcp", "tls"),
+            scanConfig = runCatching {
+                prefs.getString(KEY_SCAN_CONFIG, null)?.let {
+                    json.decodeFromString<ScanConfig>(it)
+                }
+            }.getOrNull() ?: ScanConfig()
+        )
     }
+
+    /**
+     * @param immediate true uses commit() so the data is on disk before the
+     * process can be killed; false uses apply() for high frequency writes
+     * (typing) and is flushed by [persistNow] on stop.
+     */
+    fun saveSession(session: PersistedSession, immediate: Boolean) {
+        val editor = prefs.edit().putString(KEY_SESSION, json.encodeToString(session))
+        if (immediate) editor.commit() else editor.apply()
+    }
+
+    // --- legacy accessors kept for compatibility / migration ----------------
+
+    fun loadScanConfig(): ScanConfig = loadSession().scanConfig
 
     fun saveScanConfig(config: ScanConfig) {
-        prefs.edit().putString(KEY_SCAN_CONFIG, json.encodeToString(config)).apply()
+        prefs.edit().putString(KEY_SCAN_CONFIG, json.encodeToString(config)).commit()
     }
 
-    fun loadRemark(): String = prefs.getString(KEY_REMARK, DefaultSources.DEFAULT_REMARK)
-        ?: DefaultSources.DEFAULT_REMARK
+    fun loadRemark(): String = loadSession().remark
 
     fun saveRemark(remark: String) {
-        prefs.edit().putString(KEY_REMARK, remark).apply()
+        prefs.edit().putString(KEY_REMARK, remark).commit()
     }
 
-    fun loadMaxOutput(): Int = prefs.getInt(KEY_MAX_OUTPUT, DefaultSources.DEFAULT_MAX_OUTPUT)
+    fun loadMaxOutput(): Int = loadSession().maxOutput
 
     fun saveMaxOutput(maxOutput: Int) {
-        prefs.edit().putInt(KEY_MAX_OUTPUT, maxOutput).apply()
+        prefs.edit().putInt(KEY_MAX_OUTPUT, maxOutput).commit()
     }
 
-    fun loadSelectedProtocols(): Set<String> =
-        prefs.getStringSet(KEY_PROTOCOLS, setOf("vless")) ?: setOf("vless")
+    fun loadSelectedProtocols(): Set<String> = loadSession().selectedProtocols.toSet()
 
     fun saveSelectedProtocols(protocols: Set<String>) {
-        prefs.edit().putStringSet(KEY_PROTOCOLS, protocols).apply()
+        prefs.edit().putStringSet(KEY_PROTOCOLS, protocols).commit()
     }
 
-    fun loadSelectedTransports(): Set<String> =
-        prefs.getStringSet(KEY_TRANSPORTS, setOf("ws", "grpc", "tcp", "tls"))
-            ?: setOf("ws", "grpc", "tcp", "tls")
+    fun loadSelectedTransports(): Set<String> = loadSession().selectedTransports.toSet()
 
     fun saveSelectedTransports(transports: Set<String>) {
-        prefs.edit().putStringSet(KEY_TRANSPORTS, transports).apply()
+        prefs.edit().putStringSet(KEY_TRANSPORTS, transports).commit()
     }
 
     fun saveLocalExport(content: String): String {
@@ -56,6 +89,7 @@ class ConfigPreferences(private val context: Context) {
     }
 
     companion object {
+        private const val KEY_SESSION = "session_v2"
         private const val KEY_SCAN_CONFIG = "scan_config"
         private const val KEY_REMARK = "remark"
         private const val KEY_MAX_OUTPUT = "max_output"

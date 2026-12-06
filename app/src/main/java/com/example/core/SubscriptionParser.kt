@@ -649,7 +649,7 @@ object SubscriptionParser {
 
         val fetchedNodeLists: List<List<ProxyNode>> = if (targetUrls.isNotEmpty()) {
             onLog("Initiating parallel fetch for ${targetUrls.size} sources...", com.example.model.LogLevel.SCAN)
-            val sem = Semaphore(12)
+            val sem = Semaphore(16)
             val doneCount = AtomicInteger(0)
             coroutineScope {
                 targetUrls.map { url ->
@@ -657,7 +657,7 @@ object SubscriptionParser {
                         sem.withPermit {
                             coroutineContext.ensureActive()
                             try {
-                                val body = fetchUrl(url, 8.0)
+                                val body = fetchUrl(url, 6.0)
                                 val nodesFromSource = parseSubscription(body, url)
                                 val shortName = runCatching { URI(url).path.substringAfterLast('/').ifBlank { url } }
                                     .getOrDefault(url).take(24)

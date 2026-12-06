@@ -21,6 +21,11 @@ class XrayEngine(
         File(context.filesDir, "xray_dat").apply { mkdirs() }.absolutePath
     }
 
+    // The JNI layer is not thread safe. startBatch, stop() and version probes
+    // must never touch it at the same time (cancel + pipeline used to do that
+    // and could take the whole process down).
+    private val nativeLock = Any()
+
     val excludedSignatures = mutableSetOf<String>()
 
     data class LibResponse(
@@ -29,25 +34,30 @@ class XrayEngine(
         val error: String
     )
 
-    fun detectVersion(): String {
-        return runCatching {
-            val res = decodeResponse(LibXray.xrayVersion())
-            if (res.success && res.data.isNotBlank()) res.data else res.error
-        }.getOrDefault("")
+    /** Runs a JNI call under one lock; a native failure becomes a normal result. */
+    private fun <T> native(default: T, block: () -> T): T =
+        synchronized(nativeLock) {
+            runCatching(block).getOrDefault(default)
+        }
+
+    private val detectedVersion: String by lazy {
+        val res = decodeResponse(native("") { LibXray.xrayVersion() })
+        if (res.success && res.data.isNotBlank()) res.data else res.error
     }
 
+    fun detectVersion(): String = detectedVersion
+
     fun majorVersion(): Int {
-        val ver = detectVersion()
+        val ver = detectedVersion
         val match = Regex("""(\d+)\.""").find(ver) ?: Regex("""Xray\s+(\d+)""").find(ver)
         return match?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 26
     }
 
-    fun isAvailable(): Boolean {
-        return runCatching {
+    fun isAvailable(): Boolean =
+        native(false) {
             LibXray.touch()
             true
-        }.getOrDefault(false)
-    }
+        }
 
     private fun decodeResponse(raw: String): LibResponse {
         val text = raw.trim()
@@ -88,7 +98,7 @@ class XrayEngine(
     private fun isPortOpen(port: Int): Boolean {
         return runCatching {
             Socket().use { socket ->
-                socket.connect(InetSocketAddress("127.0.0.1", port), 250)
+                socket.connect(InetSocketAddress("127.0.0.1", port), 200)
                 true
             }
         }.getOrDefault(false)
@@ -107,17 +117,20 @@ class XrayEngine(
             if (active.isEmpty()) return emptyMap()
 
             val ports = allocateFreePorts(active.size)
+            if (ports.size != active.size) return emptyMap()
+
             val jsonCfg = XrayConfigBuilder.buildConfig(active, ports, allowLegacyInsecure)
-            val reqB64 = LibXray.newXrayRunFromJSONRequest(datDir, jsonCfg)
-            val resp = decodeResponse(LibXray.runXrayFromJSON(reqB64))
+            val reqB64 = native("") { LibXray.newXrayRunFromJSONRequest(datDir, jsonCfg) }
+            val resp = decodeResponse(native("") { LibXray.runXrayFromJSON(reqB64) })
 
             if (resp.success) {
-                val deadlineMs = System.currentTimeMillis() + (config.xrayStartTimeoutSec * 1000).toLong()
+                val deadlineMs = System.currentTimeMillis() +
+                    (config.xrayStartTimeoutSec.coerceIn(1.0, 30.0) * 1000).toLong()
                 while (System.currentTimeMillis() < deadlineMs) {
                     if (ports.all { isPortOpen(it) }) {
                         return active.zip(ports).associate { (n, p) -> n.signature to p }
                     }
-                    delay(120)
+                    delay(50)
                 }
                 val openMap = mutableMapOf<String, Int>()
                 for ((n, p) in active.zip(ports)) {
@@ -126,8 +139,7 @@ class XrayEngine(
                 if (openMap.isNotEmpty()) return openMap
                 stop()
             } else {
-                val errText = resp.error
-                val badSigs = Regex("""out-([0-9a-f]{8,})""").findAll(errText)
+                val badSigs = Regex("""out-([0-9a-f]{8,})""").findAll(resp.error)
                     .map { it.groupValues[1] }
                     .toSet()
                 if (badSigs.isNotEmpty()) {
@@ -135,30 +147,20 @@ class XrayEngine(
                     excludedSignatures.addAll(badSigs)
                     if (excludedSignatures.size > before) continue
                 }
-                // If Xray failed without identifying a single outbound tag and batch > 1,
-                // split batch or return empty so the caller can isolate bad configs.
                 if (active.size == 1) {
                     excludedSignatures.add(active.first().signature)
                     return emptyMap()
                 }
-                // Bisect to isolate faulty configs
-                val mid = active.size / 2
-                val left = active.subList(0, mid)
-                val right = active.subList(mid, active.size)
-                // Return empty here; caller handles fallback or sub-batching if needed
-                throw IllegalStateException(errText.ifBlank { "Xray rejected batch of ${active.size} configs" })
+                // Let the caller isolate the offending config(s) one by one.
+                throw IllegalStateException(
+                    resp.error.ifBlank { "Xray rejected batch of ${active.size} configs" }
+                )
             }
         }
         return emptyMap()
     }
 
     fun stop() {
-        runCatching {
-            if (LibXray.getXrayState()) {
-                LibXray.stopXray()
-            } else {
-                LibXray.stopXray()
-            }
-        }
+        native(Unit) { LibXray.stopXray() }
     }
 }

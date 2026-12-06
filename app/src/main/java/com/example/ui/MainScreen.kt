@@ -38,7 +38,9 @@ import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -88,7 +90,8 @@ private data class NavItem(
     val labelRes: Int,
     val selectedIcon: ImageVector,
     val unselectedIcon: ImageVector,
-    val tag: String
+    val tag: String,
+    val index: Int
 )
 
 @Composable
@@ -109,18 +112,31 @@ fun MainScreen(viewModel: ScannerViewModel = viewModel()) {
 
     val navItems = remember {
         listOf(
-            NavItem(AppRoute.Scanner, R.string.tab_scanner, Icons.Filled.Radar, Icons.Outlined.Radar, "nav_scanner"),
-            NavItem(AppRoute.Nodes, R.string.tab_nodes, Icons.Filled.Analytics, Icons.Outlined.Analytics, "nav_nodes"),
-            NavItem(AppRoute.Settings, R.string.tab_settings, Icons.Filled.Tune, Icons.Outlined.Tune, "nav_settings")
+            NavItem(AppRoute.Scanner, R.string.tab_scanner, Icons.Filled.Radar, Icons.Outlined.Radar, "nav_scanner", 0),
+            NavItem(AppRoute.Nodes, R.string.tab_nodes, Icons.Filled.Analytics, Icons.Outlined.Analytics, "nav_nodes", 1),
+            NavItem(AppRoute.Settings, R.string.tab_settings, Icons.Filled.Tune, Icons.Outlined.Tune, "nav_settings", 2)
         )
     }
 
-    fun isSelected(item: NavItem): Boolean {
-        val name = item.route::class.qualifiedName ?: ""
-        return currentDest?.contains(name) == true || (currentDest == null && item.route == AppRoute.Scanner)
+    // Selection is driven by an explicit index, not by comparing reflective
+    // class names to the navigation route string (that comparison could get
+    // stuck highlighting the first tab).
+    var selectedIndex by remember { mutableIntStateOf(0) }
+
+    fun indexForRoute(route: String?): Int = when {
+        route?.contains("Nodes") == true -> 1
+        route?.contains("Settings") == true -> 2
+        else -> 0
     }
 
-    fun navigateTo(route: AppRoute) {
+    LaunchedEffect(currentDest) {
+        selectedIndex = indexForRoute(currentDest)
+    }
+
+    fun isSelected(item: NavItem): Boolean = selectedIndex == item.index
+
+    fun navigateTo(route: AppRoute, index: Int) {
+        selectedIndex = index // instant highlight, before NavHost settles
         navController.navigate(route) {
             popUpTo(AppRoute.Scanner) { saveState = true }
             launchSingleTop = true
@@ -159,7 +175,7 @@ fun MainScreen(viewModel: ScannerViewModel = viewModel()) {
                                 }
                                 NavigationRailItem(
                                     selected = selected,
-                                    onClick = { navigateTo(item.route) },
+                                    onClick = { navigateTo(item.route, item.index) },
                                     icon = {
                                         Icon(
                                             imageVector = if (selected) item.selectedIcon else item.unselectedIcon,
@@ -250,7 +266,7 @@ private fun TopSegmentedNavBar(
     navItems: List<NavItem>,
     nodeCount: Int,
     isSelected: (NavItem) -> Boolean,
-    onSelect: (AppRoute) -> Unit
+    onSelect: (AppRoute, Int) -> Unit
 ) {
     Box(
         modifier = Modifier
@@ -294,7 +310,7 @@ private fun TopSegmentedNavBar(
                                     Modifier
                                 }
                             )
-                            .clickable { onSelect(item.route) }
+                            .clickable { onSelect(item.route, item.index) }
                             .padding(horizontal = 8.dp, vertical = 7.dp)
                             .testTag(item.tag),
                         horizontalArrangement = Arrangement.Center,

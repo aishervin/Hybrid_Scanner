@@ -4,9 +4,9 @@ import kotlinx.serialization.Serializable
 
 @Serializable
 data class ScanConfig(
-    val maxConcurrency: Int = 80,
-    val tcpTimeoutSec: Double = 3.0,
-    val httpTimeoutSec: Double = 12.0,
+    val maxConcurrency: Int = 120,
+    val tcpTimeoutSec: Double = 2.0,
+    val httpTimeoutSec: Double = 8.0,
     val latencyLimitMs: Double = 5000.0,
     val jitterLimitMs: Double = 220.0,
     val latencySamples: Int = 1,
@@ -22,7 +22,8 @@ data class ScanConfig(
     val downloadUrl: String = "http://speed.cloudflare.com/__down",
     val uploadUrl: String = "http://speed.cloudflare.com/__up",
     val tlsInsecure: Boolean = true,
-    val xrayStartTimeoutSec: Double = 25.0
+    // Lower default: a rejected Xray batch must never block the pipeline for 25s.
+    val xrayStartTimeoutSec: Double = 8.0
 )
 
 enum class ScanPhaseStatus(val label: String) {
@@ -60,6 +61,7 @@ data class StageProgress(
         }
 }
 
+@Serializable
 data class ScanStats(
     val total: Int = 0,
     val unique: Int = 0,

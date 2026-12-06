@@ -79,9 +79,9 @@ fun SettingsScreen(
                         onClick = {
                             onUpdateConfig(
                                 config.copy(
-                                    maxConcurrency = 100,
-                                    tcpTimeoutSec = 3.0,
-                                    httpTimeoutSec = 12.0,
+                                    maxConcurrency = 120,
+                                    tcpTimeoutSec = 2.0,
+                                    httpTimeoutSec = 8.0,
                                     latencyLimitMs = 5000.0,
                                     latencySamples = 1,
                                     downloadBytes = 32768,

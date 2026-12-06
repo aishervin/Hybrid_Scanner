@@ -16,11 +16,11 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
-import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
 import java.net.InetSocketAddress
 import java.net.Proxy
 import java.net.Socket
@@ -93,6 +93,7 @@ class ScanPipeline(
                 tcpSem.withPermit {
                     currentCoroutineContext().ensureActive()
                     val updated = probeTcp(node, tcpTimeoutMs)
+                    logTcp(updated)
                     val done = tcpDone.incrementAndGet()
                     callbacks.onStageProgress(PipelineStage.TCP, done, uniqueList.size)
                     updated
@@ -116,7 +117,9 @@ class ScanPipeline(
         currentCoroutineContext().ensureActive()
 
         // ------------------------------------------------------------------
-        // Stage 2: Real Xray Handshake + Latency & Jitter Filter
+        // Stage 2 + 3: one Xray start per batch is reused for BOTH the real
+        // handshake/latency check and the payload check. Starting Xray twice
+        // for every batch was the main reason scans were slow (and crashy).
         // ------------------------------------------------------------------
         val xrayReady = engine.isAvailable()
         if (!xrayReady) {
@@ -136,45 +139,99 @@ class ScanPipeline(
         if (unsupported.isNotEmpty()) {
             callbacks.onLog("${unsupported.size} non-Xray protocol node(s) skipped (e.g. hysteria)", LogLevel.INFO)
         }
+        if (supportedTcpAlive.isEmpty()) {
+            return@coroutineScope nodeMap.values.toList()
+        }
 
         callbacks.onStageStart(PipelineStage.LATENCY, supportedTcpAlive.size)
+        callbacks.onStageStart(PipelineStage.PAYLOAD, supportedTcpAlive.size)
         callbacks.onLog("Stage 2/3: real proxy handshake + latency on ${supportedTcpAlive.size} nodes", LogLevel.SCAN)
 
         val latencyDone = AtomicInteger(0)
+        val payloadDone = AtomicInteger(0)
         val fastNodes = mutableListOf<ProxyNode>()
-        val batchSize = 36
+        val verifiedNodes = mutableListOf<ProxyNode>()
+        // Smaller batches keep the native config simple and make bad-config
+        // isolation cheap; combined processing keeps the overall scan fast.
+        val batchSize = 24
+        val batches = supportedTcpAlive.chunked(batchSize)
 
-        for (batch in supportedTcpAlive.chunked(batchSize)) {
+        for ((batchIndex, batch) in batches.withIndex()) {
             currentCoroutineContext().ensureActive()
             val proxyPorts = startBatchSafely(batch, nodeMap)
-            val latSem = Semaphore(minOf(config.maxConcurrency, 48).coerceAtLeast(1))
 
-            val batchOut = batch.map { node ->
-                async(Dispatchers.IO) {
-                    latSem.withPermit {
-                        currentCoroutineContext().ensureActive()
-                        val port = proxyPorts[node.signature]
-                        val updated = if (port == null) {
-                            node.copy(
-                                status = NodeStatus.BRAINDEAD,
-                                note = "invalid config — rejected by Xray"
+            val latSem = Semaphore(minOf(config.maxConcurrency, 32).coerceAtLeast(1))
+            val loadSem = Semaphore(minOf(config.maxConcurrency, 24).coerceAtLeast(4))
+            try {
+                val latencyOut = batch.map { node ->
+                    async(Dispatchers.IO) {
+                        latSem.withPermit {
+                            currentCoroutineContext().ensureActive()
+                            val port = proxyPorts[node.signature]
+                            val updated = if (port == null) {
+                                node.copy(
+                                    status = NodeStatus.BRAINDEAD,
+                                    note = "invalid config — rejected by Xray"
+                                )
+                            } else {
+                                measureLatency(node, port)
+                            }
+                            logLatency(updated)
+                            val done = latencyDone.incrementAndGet()
+                            callbacks.onStageProgress(
+                                PipelineStage.LATENCY,
+                                done,
+                                supportedTcpAlive.size
                             )
-                        } else {
-                            measureLatency(node, port)
+                            updated
                         }
-                        val done = latencyDone.incrementAndGet()
-                        callbacks.onStageProgress(PipelineStage.LATENCY, done, supportedTcpAlive.size)
-                        updated
+                    }
+                }.awaitAll()
+
+                val fastBatch = latencyOut.filter { it.status == NodeStatus.ALIVE }
+                fastNodes.addAll(fastBatch)
+
+                val payloadOut = fastBatch.map { node ->
+                    async(Dispatchers.IO) {
+                        loadSem.withPermit {
+                            currentCoroutineContext().ensureActive()
+                            val port = proxyPorts[node.signature]
+                            val updated = if (port == null) {
+                                node.copy(status = NodeStatus.ERROR, note = "missing proxy route")
+                            } else {
+                                measureThroughput(node, port)
+                            }
+                            logPayload(updated)
+                            val done = payloadDone.incrementAndGet()
+                            callbacks.onStageProgress(
+                                PipelineStage.PAYLOAD,
+                                done,
+                                maxOf(fastNodes.size, 1)
+                            )
+                            updated
+                        }
+                    }
+                }.awaitAll()
+
+                for (n in latencyOut) nodeMap[n.signature] = n
+                var verifiedInBatch = 0
+                for (n in payloadOut) {
+                    nodeMap[n.signature] = n
+                    if (n.status == NodeStatus.VERIFIED) {
+                        verifiedNodes.add(n)
+                        verifiedInBatch++
                     }
                 }
-            }.awaitAll()
-
-            engine.stop()
-            for (n in batchOut) {
-                nodeMap[n.signature] = n
-                if (n.status == NodeStatus.ALIVE) fastNodes.add(n)
+                callbacks.onLog(
+                    "Batch ${batchIndex + 1}/${batches.size}: ${fastBatch.size} fast, $verifiedInBatch verified",
+                    LogLevel.INFO
+                )
+            } finally {
+                // Always release the native engine, even on error / cancel.
+                engine.stop()
             }
-            stats = stats.copy(lowLatency = fastNodes.size)
+
+            stats = stats.copy(lowLatency = fastNodes.size, verified = verifiedNodes.size)
             callbacks.onNodesUpdated(nodeMap.values.toList(), stats)
         }
 
@@ -183,52 +240,6 @@ class ScanPipeline(
             "Stage 2 complete: ${fastNodes.size}/${supportedTcpAlive.size} nodes under ${config.latencyLimitMs.toInt()}ms",
             if (fastNodes.isNotEmpty()) LogLevel.OK else LogLevel.INFO
         )
-
-        if (fastNodes.isEmpty()) {
-            return@coroutineScope nodeMap.values.toList()
-        }
-        currentCoroutineContext().ensureActive()
-
-        // ------------------------------------------------------------------
-        // Stage 3: Real Download + Upload Payload Validation
-        // ------------------------------------------------------------------
-        callbacks.onStageStart(PipelineStage.PAYLOAD, fastNodes.size)
-        callbacks.onLog("Stage 3/3: payload download/upload validation on ${fastNodes.size} nodes", LogLevel.SCAN)
-
-        val payloadDone = AtomicInteger(0)
-        val verifiedNodes = mutableListOf<ProxyNode>()
-
-        for (batch in fastNodes.chunked(batchSize)) {
-            currentCoroutineContext().ensureActive()
-            val proxyPorts = startBatchSafely(batch, nodeMap)
-            val loadSem = Semaphore(minOf(config.maxConcurrency, 32).coerceAtLeast(4))
-
-            val batchOut = batch.map { node ->
-                async(Dispatchers.IO) {
-                    loadSem.withPermit {
-                        currentCoroutineContext().ensureActive()
-                        val port = proxyPorts[node.signature]
-                        val updated = if (port == null) {
-                            node.copy(status = NodeStatus.ERROR, note = "missing proxy route")
-                        } else {
-                            measureThroughput(node, port)
-                        }
-                        val done = payloadDone.incrementAndGet()
-                        callbacks.onStageProgress(PipelineStage.PAYLOAD, done, fastNodes.size)
-                        updated
-                    }
-                }
-            }.awaitAll()
-
-            engine.stop()
-            for (n in batchOut) {
-                nodeMap[n.signature] = n
-                if (n.status == NodeStatus.VERIFIED) verifiedNodes.add(n)
-            }
-            stats = stats.copy(verified = verifiedNodes.size)
-            callbacks.onNodesUpdated(nodeMap.values.toList(), stats)
-        }
-
         callbacks.onStageDone(PipelineStage.PAYLOAD, verifiedNodes.size, fastNodes.size)
         callbacks.onLog(
             "Stage 3 complete: ${verifiedNodes.size} nodes operationally verified",
@@ -246,7 +257,7 @@ class ScanPipeline(
             engine.startBatch(batch)
         } catch (e: CancellationException) {
             throw e
-        } catch (e: Exception) {
+        } catch (e: Throwable) {
             if (batch.size <= 1) {
                 batch.firstOrNull()?.let {
                     nodeMap[it.signature] = it.copy(
@@ -273,10 +284,56 @@ class ScanPipeline(
                         )
                     }
                 }
-                if (validNodes.isEmpty()) emptyMap() else runCatching { engine.startBatch(validNodes) }.getOrDefault(emptyMap())
+                if (validNodes.isEmpty()) {
+                    emptyMap()
+                } else {
+                    runCatching { engine.startBatch(validNodes) }.getOrDefault(emptyMap())
+                }
             }
         }
     }
+
+    // --- live, line-by-line monitor output ----------------------------------
+
+    private fun logTcp(node: ProxyNode) {
+        if (node.tcpOk) {
+            callbacks.onLog("TCP  ✓ ${node.displayAddress} — ${node.tcpMs?.toInt() ?: 0}ms", LogLevel.OK)
+        } else {
+            callbacks.onLog("TCP  ✗ ${node.displayAddress} — ${node.note}", LogLevel.INFO)
+        }
+    }
+
+    private fun logLatency(node: ProxyNode) {
+        val name = node.displayAddress
+        when (node.status) {
+            NodeStatus.ALIVE -> callbacks.onLog(
+                "PING ✓ $name — ${node.latencyMs?.toInt() ?: 0}ms (jitter ${node.jitterMs?.toInt() ?: 0}ms)",
+                LogLevel.OK
+            )
+            NodeStatus.SLOW -> callbacks.onLog(
+                "PING ~ $name — ${node.note}",
+                LogLevel.SCAN
+            )
+            else -> callbacks.onLog(
+                "PING ✗ $name — ${node.note.ifBlank { "no real payload" }}",
+                LogLevel.ERROR
+            )
+        }
+    }
+
+    private fun logPayload(node: ProxyNode) {
+        val name = node.displayAddress
+        if (node.status == NodeStatus.VERIFIED) {
+            callbacks.onLog(
+                "LOAD ✓ $name — ${"%.1f".format(node.downloadKbps ?: 0.0)}KB/s ↓ · ${"%.1f".format(node.uploadKbps ?: 0.0)}KB/s ↑",
+                LogLevel.OK
+            )
+        } else {
+            callbacks.onLog("LOAD ✗ $name — ${node.note.ifBlank { "payload check failed" }}", LogLevel.ERROR)
+        }
+    }
+
+    // --- network probes -----------------------------------------------------
 
     private fun probeTcp(node: ProxyNode, timeoutMs: Int): ProxyNode {
         val started = System.nanoTime()
@@ -290,7 +347,9 @@ class ScanPipeline(
                 tcpMs = ms,
                 status = NodeStatus.ALIVE
             )
-        } catch (e: Exception) {
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
             node.copy(
                 tcpOk = false,
                 status = NodeStatus.DEAD,
@@ -310,6 +369,25 @@ class ScanPipeline(
             .build()
     }
 
+    /**
+     * Drains at most [maxBytes] bytes and throws them away. Reading full
+     * response bodies into a ByteArray was a real OOM risk during scanning.
+     */
+    private fun readLimited(resp: Response, maxBytes: Long): Long {
+        val stream = resp.body?.byteStream() ?: return 0L
+        val buf = ByteArray(8192)
+        var total = 0L
+        stream.use { input ->
+            while (total < maxBytes) {
+                val want = minOf(buf.size.toLong(), maxBytes - total).toInt()
+                val read = input.read(buf, 0, want)
+                if (read <= 0) break
+                total += read
+            }
+        }
+        return total
+    }
+
     private fun measureLatency(node: ProxyNode, port: Int): ProxyNode {
         val client = proxiedClient(port, minOf(config.httpTimeoutSec, 8.0))
         val samples = mutableListOf<Double>()
@@ -325,13 +403,15 @@ class ScanPipeline(
                         .build()
                     val started = System.nanoTime()
                     client.newCall(req).execute().use { resp ->
-                        val bytes = resp.body?.bytes() ?: ByteArray(0)
+                        val bytes = readLimited(resp, 4096L)
                         val ms = (System.nanoTime() - started) / 1_000_000.0
-                        if (resp.code < 500 && bytes.isNotEmpty()) {
+                        if (resp.code < 500 && bytes > 0) {
                             samples.add(ms)
                         }
                     }
-                } catch (_: Exception) {
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Throwable) {
                 }
             }
             if (samples.isNotEmpty()) break
@@ -373,6 +453,7 @@ class ScanPipeline(
 
         val sep = if ('?' in config.downloadUrl) '&' else '?'
         val downUrl = "${config.downloadUrl}${sep}bytes=${config.downloadBytes}"
+        val maxRead = maxOf(4096L, config.downloadBytes * 2L, config.minDownloadBytes * 2L)
         try {
             val req = Request.Builder()
                 .url(downUrl)
@@ -382,14 +463,15 @@ class ScanPipeline(
                 .build()
             val started = System.nanoTime()
             client.newCall(req).execute().use { resp ->
-                val bytes = resp.body?.bytes() ?: ByteArray(0)
+                downBytes = readLimited(resp, maxRead)
                 val ms = (System.nanoTime() - started) / 1_000_000.0
-                downBytes = bytes.size.toLong()
                 if (ms > 0) {
                     downKbps = (downBytes / 1024.0) / (ms / 1000.0)
                 }
             }
-        } catch (e: Exception) {
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
             notes.add("download:${e.javaClass.simpleName}")
         }
 
@@ -407,7 +489,7 @@ class ScanPipeline(
                 .build()
             val started = System.nanoTime()
             client.newCall(req).execute().use { resp ->
-                resp.body?.bytes()
+                readLimited(resp, 4096L)
                 val ms = (System.nanoTime() - started) / 1_000_000.0
                 if (resp.code < 500) {
                     upBytes = payload.size.toLong()
@@ -418,7 +500,9 @@ class ScanPipeline(
                     notes.add("upload:HTTP${resp.code}")
                 }
             }
-        } catch (e: Exception) {
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
             notes.add("upload:${e.javaClass.simpleName}")
         }
 

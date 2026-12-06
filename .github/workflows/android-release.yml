@@ -33,54 +33,81 @@ jobs:
         with:
           gradle-version: '9.3.1'
 
-      - name: Decode Release Keystore (if configured in GitHub Secrets)
-        id: keystore
+      # First run generates ONE signing key and stores it as repository
+      # secrets. Every later run reuses it, so APK updates keep the same
+      # signature and Android never rejects them as a different app.
+      - name: Resolve persistent release signing key
         env:
-          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          GH_TOKEN: ${{ secrets.GH_PAT }}
+          EXISTING_KEYSTORE_B64: ${{ secrets.KEYSTORE_BASE64 }}
+          EXISTING_STORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          EXISTING_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          EXISTING_KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
         run: |
-          if [ -n "$KEYSTORE_BASE64" ]; then
-            echo "$KEYSTORE_BASE64" | base64 --decode > "${{ runner.temp }}/release.keystore"
-            echo "keystore_path=${{ runner.temp }}/release.keystore" >> "$GITHUB_OUTPUT"
-            echo "has_release_keystore=true" >> "$GITHUB_OUTPUT"
+          set -euo pipefail
+          KS="${RUNNER_TEMP}/release.keystore"
+          if [ -n "${EXISTING_KEYSTORE_B64}" ]; then
+            echo "${EXISTING_KEYSTORE_B64}" | base64 --decode > "$KS"
+            STORE_PASS="${EXISTING_STORE_PASSWORD:-android}"
+            KEY_PASS="${EXISTING_KEY_PASSWORD:-$STORE_PASS}"
+            ALIAS="${EXISTING_KEY_ALIAS:-hybridscanner}"
+            echo "Using the persistent signing key stored in repository secrets."
           else
-            echo "No KEYSTORE_BASE64 secret found; generating CI signing keystore."
+            STORE_PASS="$(openssl rand -hex 24)"
+            KEY_PASS="$(openssl rand -hex 24)"
+            ALIAS="hybridscanner"
             keytool -genkeypair -v \
-              -keystore "${{ runner.temp }}/release.keystore" \
-              -alias hybridscanner \
+              -keystore "$KS" \
+              -alias "$ALIAS" \
               -keyalg RSA -keysize 2048 -validity 10000 \
-              -storepass android -keypass android \
-              -dname "CN=SHEN Hybrid Scanner, O=SHEN, C=IR"
-            echo "keystore_path=${{ runner.temp }}/release.keystore" >> "$GITHUB_OUTPUT"
-            echo "has_release_keystore=false" >> "$GITHUB_OUTPUT"
+              -storepass "$STORE_PASS" -keypass "$KEY_PASS" \
+              -dname "CN=SHEN Hybrid Scanner, O=SHEN, C=IR" >/dev/null
+            if [ -n "${GH_TOKEN:-}" ]; then
+              B64="$(base64 -w0 "$KS")"
+              gh secret set KEYSTORE_BASE64 --repo "$GITHUB_REPOSITORY" --body "$B64"
+              gh secret set KEYSTORE_PASSWORD --repo "$GITHUB_REPOSITORY" --body "$STORE_PASS"
+              gh secret set KEY_PASSWORD --repo "$GITHUB_REPOSITORY" --body "$KEY_PASS"
+              gh secret set KEY_ALIAS --repo "$GITHUB_REPOSITORY" --body "$ALIAS"
+              echo "Created persistent signing secrets. Future releases reuse this key."
+            else
+              echo "::warning::GH_PAT secret is missing — using an ephemeral key. Add a PAT with Secrets:write so the next release reuses one permanent key."
+            fi
           fi
+          echo "::add-mask::$STORE_PASS"
+          echo "::add-mask::$KEY_PASS"
+          echo "RELEASE_STORE_FILE=$KS" >> "$GITHUB_ENV"
+          echo "RELEASE_STORE_PASSWORD=$STORE_PASS" >> "$GITHUB_ENV"
+          echo "RELEASE_KEY_PASSWORD=$KEY_PASS" >> "$GITHUB_ENV"
+          echo "RELEASE_KEY_ALIAS=$ALIAS" >> "$GITHUB_ENV"
 
-      - name: Build Signed Release APK
-        env:
-          RELEASE_STORE_FILE: ${{ steps.keystore.outputs.keystore_path }}
-          RELEASE_STORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD || 'android' }}
-          RELEASE_KEY_ALIAS: ${{ secrets.KEY_ALIAS || 'hybridscanner' }}
-          RELEASE_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD || 'android' }}
-        run: gradle assembleRelease --no-daemon
-
-      - name: Prepare APK artifact
-        id: apk
+      - name: Compute release version
+        id: version
         run: |
-          APK_PATH=$(find app/build/outputs/apk/release -name "*.apk" | head -n 1)
-          if [ -z "$APK_PATH" ]; then
-            echo "Release APK not found!" >&2
-            exit 1
-          fi
+          set -euo pipefail
           TAG="${{ github.event.inputs.release_tag }}"
           if [ -z "$TAG" ] && [[ "${{ github.ref }}" == refs/tags/* ]]; then
             TAG="${{ github.ref_name }}"
           fi
           if [ -z "$TAG" ] && [[ "${{ github.event_name }}" == "push" ]]; then
-            if [ "${{ github.run_number }}" -eq 1 ]; then
-              TAG="v1.0.0"
-            else
-              TAG="v1.0.${{ github.run_number }}"
-            fi
+            TAG="v1.0.${{ github.run_number }}"
           fi
+          echo "release_tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "VERSION_CODE=${{ github.run_number }}" >> "$GITHUB_ENV"
+          echo "VERSION_NAME=${TAG:-1.0.${GITHUB_RUN_NUMBER}}" >> "$GITHUB_ENV"
+
+      - name: Build Signed Release APK
+        run: gradle assembleRelease --no-daemon
+
+      - name: Prepare APK artifact
+        id: apk
+        run: |
+          set -euo pipefail
+          APK_PATH=$(find app/build/outputs/apk/release -name "*.apk" | head -n 1)
+          if [ -z "$APK_PATH" ]; then
+            echo "Release APK not found!" >&2
+            exit 1
+          fi
+          TAG="${{ steps.version.outputs.release_tag }}"
           OUT_NAME="HybridScanner-${TAG:-build-${GITHUB_RUN_NUMBER}}.apk"
           cp "$APK_PATH" "$OUT_NAME"
           echo "apk_file=$OUT_NAME" >> "$GITHUB_OUTPUT"

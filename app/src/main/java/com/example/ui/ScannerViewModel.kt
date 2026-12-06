@@ -9,6 +9,7 @@ import com.example.core.SubscriptionExporter
 import com.example.core.SubscriptionParser
 import com.example.core.XrayEngine
 import com.example.data.ConfigPreferences
+import com.example.data.PersistedSession
 import com.example.model.LogLevel
 import com.example.model.NodeStatus
 import com.example.model.PipelineStage
@@ -96,25 +97,78 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
     }
 
     private fun buildInitialState(): ScannerUiState {
-        val savedProtocols = prefs.loadSelectedProtocols()
-        val savedTransports = prefs.loadSelectedTransports()
+        val saved = prefs.loadSession()
         return ScannerUiState(
-            remark = prefs.loadRemark(),
-            maxOutputText = prefs.loadMaxOutput().toString(),
+            rawInput = saved.rawInput,
+            remark = saved.remark,
+            maxOutputText = saved.maxOutput.toString(),
             protocols = DefaultSources.DEFAULT_PROTOCOLS.map {
-                it.copy(selected = it.id in savedProtocols)
+                it.copy(selected = it.id in saved.selectedProtocols)
             },
             transports = DefaultSources.DEFAULT_TRANSPORTS.map {
-                it.copy(selected = it.id in savedTransports)
+                it.copy(selected = it.id in saved.selectedTransports)
             },
-            scanConfig = prefs.loadScanConfig(),
+            scanConfig = saved.scanConfig,
+            extractedUris = saved.extractedUris,
+            verifiedUris = saved.verifiedUris,
+            resultMode = runCatching { ResultMode.valueOf(saved.resultMode) }
+                .getOrDefault(ResultMode.EXTRACTED),
+            allNodes = restoreNodes(saved),
+            stats = saved.stats,
+            phaseStatus = runCatching { ScanPhaseStatus.valueOf(saved.phaseStatus) }
+                .getOrDefault(ScanPhaseStatus.IDLE),
+            termStatusText = saved.termStatusText,
+            overallProgress = saved.overallProgress,
+            resultHint = saved.resultHint,
+            savedLocalPath = saved.savedLocalPath,
             xrayReady = true,
             xrayVersion = "on-demand"
         )
     }
 
+    private fun restoreNodes(saved: PersistedSession): List<ProxyNode> {
+        val uris = if (saved.resultMode == ResultMode.VERIFIED.name) {
+            saved.verifiedUris
+        } else {
+            saved.extractedUris
+        }
+        return uris.mapNotNull { SubscriptionParser.parseUri(it, "restored") }
+    }
+
+    /** Writes one consistent snapshot; called after every meaningful state change. */
+    private fun persistState(immediate: Boolean) {
+        val s = _uiState.value
+        prefs.saveSession(
+            PersistedSession(
+                rawInput = s.rawInput,
+                remark = s.remark,
+                maxOutput = s.maxOutputText.toIntOrNull()
+                    ?: DefaultSources.DEFAULT_MAX_OUTPUT,
+                selectedProtocols = s.protocols.filter { it.selected }.map { it.id },
+                selectedTransports = s.transports.filter { it.selected }.map { it.id },
+                scanConfig = s.scanConfig,
+                extractedUris = s.extractedUris,
+                verifiedUris = s.verifiedUris,
+                resultMode = s.resultMode.name,
+                stats = s.stats,
+                phaseStatus = s.phaseStatus.name,
+                termStatusText = s.termStatusText,
+                overallProgress = s.overallProgress,
+                resultHint = s.resultHint,
+                savedLocalPath = s.savedLocalPath
+            ),
+            immediate = immediate
+        )
+    }
+
+    /** Public flush used by MainActivity.onStop() and onCleared(). */
+    fun persistNow() {
+        persistState(immediate = true)
+    }
+
     fun updateRawInput(value: String) {
         _uiState.update { it.copy(rawInput = value) }
+        persistState(immediate = false)
     }
 
     fun appendFileContent(fileName: String, content: String, bytesSize: Int) {
@@ -123,17 +177,18 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
             it.copy(rawInput = merged)
         }
         appendLog("Attached file: $fileName (${"%.1f".format(bytesSize / 1024.0)} KB)", LogLevel.OK)
+        persistState(immediate = true)
     }
 
     fun updateRemark(value: String) {
-        prefs.saveRemark(value)
         _uiState.update { it.copy(remark = value) }
+        persistState(immediate = false)
     }
 
     fun updateMaxOutput(value: String) {
         val cleaned = value.filter { it.isDigit() }
-        cleaned.toIntOrNull()?.let { prefs.saveMaxOutput(it.coerceIn(1, 20000)) }
         _uiState.update { it.copy(maxOutputText = cleaned) }
+        persistState(immediate = false)
     }
 
     fun toggleProtocol(id: String) {
@@ -141,9 +196,9 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
             val updated = state.protocols.map {
                 if (it.id == id) it.copy(selected = !it.selected) else it
             }
-            prefs.saveSelectedProtocols(updated.filter { it.selected }.map { it.id }.toSet())
             state.copy(protocols = updated)
         }
+        persistState(immediate = true)
     }
 
     fun toggleTransport(id: String) {
@@ -151,13 +206,14 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
             val updated = state.transports.map {
                 if (it.id == id) it.copy(selected = !it.selected) else it
             }
-            prefs.saveSelectedTransports(updated.filter { it.selected }.map { it.id }.toSet())
             state.copy(transports = updated)
         }
+        persistState(immediate = true)
     }
 
     fun setResultMode(mode: ResultMode) {
         _uiState.update { it.copy(resultMode = mode) }
+        persistState(immediate = true)
     }
 
     fun updateNodeFilter(query: String) {
@@ -169,19 +225,19 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun updateScanConfig(config: ScanConfig) {
-        prefs.saveScanConfig(config)
         _uiState.update { it.copy(scanConfig = config) }
+        persistState(immediate = true)
     }
 
     fun resetConfigDefaults() {
         val defaults = ScanConfig()
-        prefs.saveScanConfig(defaults)
         _uiState.update {
             it.copy(
                 scanConfig = defaults,
                 toastMessage = "Tuning reset to defaults"
             )
         }
+        persistState(immediate = true)
     }
 
     fun clearToast() {
@@ -205,7 +261,7 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
             message = message
         )
         _uiState.update { state ->
-            val next = (state.logs + entry).takeLast(200)
+            val next = (state.logs + entry).takeLast(400)
             state.copy(logs = next)
         }
     }
@@ -280,6 +336,7 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
                         toastMessage = "${summary.extractedUris.size} configs extracted"
                     )
                 }
+                persistState(immediate = true)
             } catch (_: CancellationException) {
                 appendLog("Extraction cancelled by user.", LogLevel.ERROR)
                 _uiState.update {
@@ -290,7 +347,8 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
                         overallProgress = 0f
                     )
                 }
-            } catch (e: Exception) {
+                persistState(immediate = true)
+            } catch (e: Throwable) {
                 appendLog("Extraction error: ${e.message ?: "unknown"}", LogLevel.ERROR)
                 _uiState.update {
                     it.copy(
@@ -301,6 +359,7 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
                         toastMessage = e.message ?: "Extraction failed"
                     )
                 }
+                persistState(immediate = true)
             }
         }
     }
@@ -358,13 +417,30 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
                             PipelineStage.LATENCY -> 1
                             PipelineStage.PAYLOAD -> 2
                         }
+                        val stageLabel = when (stage) {
+                            PipelineStage.TCP -> "TCP"
+                            PipelineStage.LATENCY -> "PING"
+                            PipelineStage.PAYLOAD -> "PAYLOAD"
+                        }
                         val pct = ((stageIdx * 33.33f) + ((done.toFloat() / maxOf(total, 1)) * 33.33f)) / 100f
                         _uiState.update { cur ->
                             val nextStages = cur.stages.toMutableMap()
                             nextStages[stage] = StageProgress(stage, StageState.ACTIVE, done, total)
+                            val summary = listOf(PipelineStage.TCP, PipelineStage.LATENCY, PipelineStage.PAYLOAD)
+                                .joinToString(" · ") { s ->
+                                    val p = nextStages[s] ?: StageProgress(s)
+                                    val short = when (s) {
+                                        PipelineStage.TCP -> "TCP"
+                                        PipelineStage.LATENCY -> "PING"
+                                        PipelineStage.PAYLOAD -> "PAY"
+                                    }
+                                    "$short ${p.done}/${p.total}"
+                                }
                             cur.copy(
                                 stages = nextStages,
-                                overallProgress = pct.coerceIn(0f, 1f)
+                                overallProgress = pct.coerceIn(0f, 1f),
+                                // Live, always-changing title for the monitor header.
+                                termStatusText = "$stageLabel $done/$total  [$summary]"
                             )
                         }
                     }
@@ -433,6 +509,7 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
                         }
                     )
                 }
+                persistState(immediate = true)
             } catch (_: CancellationException) {
                 pipeline.stop()
                 appendLog("Hybrid Scan cancelled by user.", LogLevel.ERROR)
@@ -444,7 +521,8 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
                         resultHint = "The scan was cancelled. Your extracted list is still available."
                     )
                 }
-            } catch (e: Exception) {
+                persistState(immediate = true)
+            } catch (e: Throwable) {
                 pipeline.stop()
                 appendLog("Hybrid Scan failed: ${e.message ?: "unknown error"}", LogLevel.ERROR)
                 _uiState.update {
@@ -456,6 +534,7 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
                         toastMessage = e.message ?: "Hybrid Scan failed"
                     )
                 }
+                persistState(immediate = true)
             } finally {
                 activePipeline = null
             }
@@ -480,6 +559,7 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
 
     override fun onCleared() {
         super.onCleared()
+        persistNow()
         activePipeline?.stop()
         activeJob?.cancel()
     }
