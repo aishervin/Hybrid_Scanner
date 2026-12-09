@@ -19,31 +19,32 @@ android {
     }
 
     signingConfigs {
-        create("debugConfig") {
-            storeFile = file("${rootDir}/debug.keystore")
-            storePassword = "android"
-            keyAlias = "androiddebugkey"
-            keyPassword = "android"
-        }
         create("release") {
             val keystorePath = System.getenv("RELEASE_STORE_FILE")
+            val requireSigning = project.providers.gradleProperty("requireReleaseSigning")
+                .orNull?.toBoolean() == true
             if (!keystorePath.isNullOrBlank() && file(keystorePath).exists()) {
                 storeFile = file(keystorePath)
                 storePassword = System.getenv("RELEASE_STORE_PASSWORD") ?: ""
                 keyAlias = System.getenv("RELEASE_KEY_ALIAS") ?: ""
                 keyPassword = System.getenv("RELEASE_KEY_PASSWORD") ?: ""
-            } else {
-                storeFile = file("${rootDir}/debug.keystore")
-                storePassword = "android"
-                keyAlias = "androiddebugkey"
-                keyPassword = "android"
+            } else if (requireSigning) {
+                // Never fall back to a debug key for a release build: Android
+                // would treat the APK as a different app and refuse updates.
+                throw GradleException(
+                    "Release signing environment is missing (" +
+                        "RELEASE_STORE_FILE / RELEASE_STORE_PASSWORD / " +
+                        "RELEASE_KEY_ALIAS / RELEASE_KEY_PASSWORD). " +
+                        "Refusing to produce an unsigned or debug-signed release APK."
+                )
             }
         }
     }
 
     buildTypes {
         debug {
-            signingConfig = signingConfigs.getByName("debugConfig")
+            // Let AGP use the default debug keystore (~/.android/debug.keystore)
+            // instead of a repository-local one that may not exist on CI.
             ndk {
                 abiFilters += listOf("arm64-v8a", "x86_64")
             }

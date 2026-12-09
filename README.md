@@ -32,27 +32,36 @@
 
 </div>
 
-## Release signing (one-time setup)
+## Release signing & versioning
 
 The release workflow keeps **one permanent signing key** so every new APK is
-installed as an update of the previous one:
+installed as an update of the previous one.
 
-1. Add a repository secret named `GH_PAT` containing a token with
-   **Secrets: write** permission (classic PAT: `repo` scope; fine-grained PAT:
-   repository access + *Secrets: Read and write*).
-2. Run the **Build & Release Signed Android APK** workflow once. On that first
-   run it generates a 2048-bit RSA keystore with random passwords and stores
-   `KEYSTORE_BASE64`, `KEYSTORE_PASSWORD`, `KEY_PASSWORD` and `KEY_ALIAS` as
-   repository secrets automatically.
-3. All later runs read those secrets and sign with the **same** key. Never
-   delete/rotate those four secrets, otherwise users will need to uninstall
-   before updating.
+- **Certificate SHA-256:**
+  `4ffa6e32453e51c8158c5c6f0a65f24db4435056e773b430a4e89e17c50c28cb`
+  (`CN=SHEN Hybrid Scanner, O=SHEN, C=IR`)
+- The four signing secrets — `KEYSTORE_BASE64`, `KEYSTORE_PASSWORD`,
+  `KEY_PASSWORD`, `KEY_ALIAS` — must **never** be deleted or rotated.
+- If `KEYSTORE_BASE64` is missing, the workflow **fails instead of generating
+  a new key**. A new key is only created when a maintainer manually runs the
+  workflow with `bootstrap_signing=true`, and that is intended solely for a
+  brand-new app.
+- After every build, the certificate inside the APK is compared with the
+  pinned SHA-256 above. A mismatch aborts the release before upload.
+- `GH_PAT` (classic `repo` scope, or fine-grained *Secrets: Read and write*)
+  is only needed for the one-time bootstrap.
 
-If `GH_PAT` is absent the workflow still builds, but with a throwaway key and
-a warning — updates will not work until the PAT is added.
+Versioning rules:
 
-`versionCode` is taken from the workflow run number and `versionName` from the
-release tag, so each release is a proper update.
+- `versionName` follows `vMAJOR.MINOR.PATCH`; every release increments the
+  final number: `v1.0.9` → `v1.0.10` → `v1.0.11` → …
+- `versionCode` is derived from the same numbers as
+  `MAJOR*1,000,000 + MINOR*1,000 + PATCH` (e.g. `v1.0.10` → `1000010`), so it
+  keeps increasing even if the workflow is renamed or its run counter resets.
+- A version that would not be strictly newer than the latest `v*` tag is
+  rejected before building, preventing downgrade APKs.
+- Every push to `main` or to a `v*` tag creates a GitHub Release containing
+  the signed APK and its SHA-256 checksum.
 
 <div align="center">
   <strong>☬ Exclusive SHΞN™ Made</strong>
