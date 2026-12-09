@@ -162,7 +162,7 @@ fun SettingsScreen(
                     PresetSelectorCard(
                         title = "STRICT",
                         badge = "≤ 600ms",
-                        description = "High quality · 2 ping samples · 64KB DL / 32KB UL",
+                        description = "High quality · 3 ping samples · 64KB DL / 32KB UL",
                         selected = activePreset == ScanPreset.STRICT,
                         onClick = {
                             val p = ScanConfig.strictPreset()
@@ -205,7 +205,7 @@ fun SettingsScreen(
                             color = TextPrimary
                         )
                         Text(
-                            text = "Automatically run TCP → Xray Ping → Payload test right after extraction finishes",
+                            text = "Automatically run TCP → Xray Ping → Payload → Browser test right after extraction finishes",
                             style = MaterialTheme.typography.bodySmall,
                             color = TextMuted
                         )
@@ -213,6 +213,111 @@ fun SettingsScreen(
                     Switch(
                         checked = autoRunHybrid,
                         onCheckedChange = onToggleAutoRunHybrid,
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = ObsidianBg,
+                            checkedTrackColor = GoldAccent,
+                            uncheckedThumbColor = TextMuted,
+                            uncheckedTrackColor = SurfaceInput
+                        )
+                    )
+                }
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(SurfaceInput)
+                        .border(1.dp, SubtleBorder, RoundedCornerShape(12.dp))
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+                        Text(
+                            text = "Auto-Calibrate From Network",
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = TextPrimary
+                        )
+                        Text(
+                            text = "Pre-flight chooses timeouts, data caps, and concurrency from Wi-Fi / cellular / DPI health",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TextMuted
+                        )
+                    }
+                    Switch(
+                        checked = config.autoCalibrate,
+                        onCheckedChange = { onUpdateConfig(config.copy(autoCalibrate = it)) },
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = ObsidianBg,
+                            checkedTrackColor = GoldAccent,
+                            uncheckedThumbColor = TextMuted,
+                            uncheckedTrackColor = SurfaceInput
+                        )
+                    )
+                }
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(SurfaceInput)
+                        .border(1.dp, SubtleBorder, RoundedCornerShape(12.dp))
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+                        Text(
+                            text = "Metered / Data-Saver Caps",
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = TextPrimary
+                        )
+                        Text(
+                            text = "Use 16KB DL / 8KB UL even on Wi-Fi to reduce mobile data usage",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TextMuted
+                        )
+                    }
+                    Switch(
+                        checked = config.dataSaver,
+                        onCheckedChange = { onUpdateConfig(config.copy(dataSaver = it)) },
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = ObsidianBg,
+                            checkedTrackColor = GoldAccent,
+                            uncheckedThumbColor = TextMuted,
+                            uncheckedTrackColor = SurfaceInput
+                        )
+                    )
+                }
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(SurfaceInput)
+                        .border(1.dp, SubtleBorder, RoundedCornerShape(12.dp))
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+                        Text(
+                            text = "Browser Content Check",
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = TextPrimary
+                        )
+                        Text(
+                            text = "Fetch a real HTML page through each node to reject DPI/spoofed block pages",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TextMuted
+                        )
+                    }
+                    Switch(
+                        checked = config.browserCheckEnabled,
+                        onCheckedChange = { onUpdateConfig(config.copy(browserCheckEnabled = it)) },
                         colors = SwitchDefaults.colors(
                             checkedThumbColor = ObsidianBg,
                             checkedTrackColor = GoldAccent,

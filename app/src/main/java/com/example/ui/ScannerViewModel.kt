@@ -1,20 +1,29 @@
 package com.example.ui
 
 import android.app.Application
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.core.DefaultSources
 import com.example.core.ScanPipeline
+import com.example.core.net.PreflightAnalyzer
 import com.example.core.SubscriptionExporter
 import com.example.core.SubscriptionParser
 import com.example.core.XrayEngine
 import com.example.data.ConfigPreferences
 import com.example.data.PersistedSession
+import com.example.model.EffectiveScanProfile
 import com.example.model.LogLevel
+import com.example.model.NetworkHealth
 import com.example.model.NodeSortMode
 import com.example.model.NodeStatus
 import com.example.model.NodeStatusFilter
+import com.example.model.NodeVerdict
 import com.example.model.PipelineStage
+import com.example.model.PreflightReport
 import com.example.model.ProtocolOption
 import com.example.model.ProxyNode
 import com.example.model.ResultMode
@@ -54,7 +63,8 @@ data class ScannerUiState(
     val stages: Map<PipelineStage, StageProgress> = mapOf(
         PipelineStage.TCP to StageProgress(PipelineStage.TCP),
         PipelineStage.LATENCY to StageProgress(PipelineStage.LATENCY),
-        PipelineStage.PAYLOAD to StageProgress(PipelineStage.PAYLOAD)
+        PipelineStage.PAYLOAD to StageProgress(PipelineStage.PAYLOAD),
+        PipelineStage.BROWSER to StageProgress(PipelineStage.BROWSER)
     ),
     val stats: ScanStats = ScanStats(),
     val showScanStats: Boolean = false,
@@ -68,6 +78,9 @@ data class ScannerUiState(
     val nodeSortMode: NodeSortMode = NodeSortMode.BEST,
     val nodeStatusFilter: NodeStatusFilter = NodeStatusFilter.LIVE,
     val scanConfig: ScanConfig = ScanConfig(),
+    val preflight: PreflightReport? = null,
+    val effectiveProfile: EffectiveScanProfile? = null,
+    val isPreflightRunning: Boolean = false,
     val xrayReady: Boolean = false,
     val xrayVersion: String = "checking…",
     val xrayMajorVersion: Int = 26,
@@ -93,6 +106,7 @@ data class ScannerUiState(
 class ScannerViewModel(application: Application) : AndroidViewModel(application) {
 
     private val prefs = ConfigPreferences(application)
+    private val preflightAnalyzer = PreflightAnalyzer(application)
     private val logIdGen = AtomicLong(0L)
     private val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.US)
     private val persistLock = Any()
@@ -100,6 +114,11 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
 
     private var activeJob: Job? = null
     private var activePipeline: ScanPipeline? = null
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    @Volatile
+    private var lastTransportKey: String? = null
+    @Volatile
+    private var networkPauseRequested = false
 
     @Volatile
     private var lastCheckpointMs: Long = 0L
@@ -175,6 +194,10 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
                 tcpAlive = restoredNodes.count { it.tcpOk },
                 lowLatency = restoredNodes.count { it.status == NodeStatus.ALIVE || it.status == NodeStatus.VERIFIED },
                 verified = restoredNodes.count { it.status == NodeStatus.VERIFIED },
+                browserVerified = restoredNodes.count { it.browserCheckPassed },
+                unstable = restoredNodes.count { it.effectiveVerdict == NodeVerdict.UNSTABLE },
+                choked = restoredNodes.count { it.effectiveVerdict == NodeVerdict.CHOKED },
+                dead = restoredNodes.count { it.effectiveVerdict == NodeVerdict.DEAD },
                 remaining = pendingCount
             )
         } else {
@@ -218,6 +241,8 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
             autoRunHybrid = saved.autoRunHybrid,
             exportBase64 = saved.exportBase64,
             scanConfig = saved.scanConfig,
+            preflight = saved.preflight,
+            effectiveProfile = saved.effectiveProfile,
             extractedUris = saved.extractedUris,
             verifiedUris = restoredVerified,
             allNodes = restoredNodes,
@@ -258,6 +283,8 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
             autoRunHybrid = s.autoRunHybrid,
             exportBase64 = s.exportBase64,
             scanConfig = s.scanConfig,
+            preflight = s.preflight,
+            effectiveProfile = s.effectiveProfile,
             extractedUris = s.extractedUris,
             verifiedUris = s.verifiedUris,
             allNodes = s.allNodes,
@@ -371,7 +398,10 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun updateScanConfig(config: ScanConfig) {
-        _uiState.update { it.copy(scanConfig = config) }
+        _uiState.update { cur ->
+            val recalibrated = cur.preflight?.let { PreflightAnalyzer.calibrate(it, config) }
+            cur.copy(scanConfig = config, effectiveProfile = recalibrated)
+        }
         persistState(immediate = true)
     }
 
@@ -404,6 +434,9 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
                 stages = resetStages(),
                 stats = ScanStats(),
                 showScanStats = false,
+                preflight = null,
+                effectiveProfile = null,
+                isPreflightRunning = false,
                 logs = emptyList(),
                 extractedUris = emptyList(),
                 verifiedUris = emptyList(),
@@ -468,8 +501,60 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    private suspend fun ensurePreflight(force: Boolean = false): EffectiveScanProfile {
+        val state = _uiState.value
+        val cached = state.preflight
+        if (!force && cached != null &&
+            System.currentTimeMillis() - cached.timestampMs < 120_000L
+        ) {
+            val existing = state.effectiveProfile
+            if (existing != null) return existing
+            val calibrated = PreflightAnalyzer.calibrate(cached, state.scanConfig)
+            _uiState.update { it.copy(effectiveProfile = calibrated) }
+            return calibrated
+        }
+
+        appendLog("Pre-flight: probing link, DNS, egress and direct TLS baseline…", LogLevel.SCAN)
+        _uiState.update { it.copy(isPreflightRunning = true) }
+        val report = try {
+            preflightAnalyzer.analyze()
+        } catch (e: CancellationException) {
+            _uiState.update { it.copy(isPreflightRunning = false) }
+            throw e
+        } catch (_: Throwable) {
+            PreflightReport(
+                timestampMs = System.currentTimeMillis(),
+                health = NetworkHealth.UNKNOWN,
+                notes = "Pre-flight probe failed; falling back to manual/default profile."
+            )
+        }
+        val profile = PreflightAnalyzer.calibrate(report, _uiState.value.scanConfig)
+        _uiState.update {
+            it.copy(
+                preflight = report,
+                effectiveProfile = profile,
+                isPreflightRunning = false
+            )
+        }
+        val healthText = report.health.label
+        val ipText = report.displayPublicIp.ifBlank { "IP hidden" }
+        appendLog(
+            "Pre-flight: $healthText · ${report.linkLabel} · $ipText · ${profile.mode}",
+            if (report.health == NetworkHealth.RESTRICTED) LogLevel.ERROR else LogLevel.INFO
+        )
+        return profile
+    }
+
+    fun refreshPreflight() {
+        if (_uiState.value.isBusy || _uiState.value.isPreflightRunning) return
+        viewModelScope.launch(Dispatchers.IO) {
+            ensurePreflight(force = true)
+            persistState(immediate = true)
+        }
+    }
+
     fun startExtraction() {
-        if (_uiState.value.isBusy) return
+        if (_uiState.value.isBusy || _uiState.value.isPreflightRunning) return
         val allowedProtos = _uiState.value.protocols.filter { it.selected }.map { it.id }.toSet()
         val allowedNets = _uiState.value.transports.filter { it.selected }.map { it.id }.toSet()
         if (allowedProtos.isEmpty() || allowedNets.isEmpty()) {
@@ -496,7 +581,7 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
                     stats = ScanStats(),
                     stages = resetStages(),
                     resultHint = if (shouldAutoHybrid) {
-                        "Automated pipeline running: Extract → TCP → Xray Ping → Real Payload…"
+                        "Automated pipeline running: Extract → TCP → Xray Ping → Payload → Browser…"
                     } else {
                         "Extracting and scoring configurations…"
                     }
@@ -504,6 +589,7 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
             }
 
             try {
+                ensurePreflight(force = true)
                 val summary = SubscriptionParser.extractAndScore(
                     rawInput = _uiState.value.rawInput,
                     allowedProtocols = allowedProtos,
@@ -577,6 +663,7 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
                     it.copy(
                         isExtracting = false,
                         isHybridRunning = false,
+                        isPreflightRunning = false,
                         phaseStatus = ScanPhaseStatus.INTERRUPTED,
                         termStatusText = "CANCELLED",
                         overallProgress = 0f
@@ -590,6 +677,7 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
                     it.copy(
                         isExtracting = false,
                         isHybridRunning = false,
+                        isPreflightRunning = false,
                         phaseStatus = ScanPhaseStatus.ERROR,
                         termStatusText = "ERROR DETECTED",
                         overallProgress = 0f,
@@ -603,7 +691,7 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
 
     fun startHybridScan() {
         val state = _uiState.value
-        if (state.isBusy) return
+        if (state.isBusy || state.isPreflightRunning) return
 
         val existingNodes = if (state.extractedUris.isNotEmpty() && state.allNodes.isNotEmpty()) {
             state.allNodes
@@ -626,6 +714,7 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
 
         val epoch = runEpoch.incrementAndGet()
         activeJob = viewModelScope.launch(Dispatchers.IO) {
+            ensurePreflight(force = true)
             executeHybridPipeline(
                 preParsedNodes = existingNodes.ifEmpty { null },
                 rawInputs = inputs.ifEmpty { null },
@@ -637,9 +726,10 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
 
     fun resumeInterruptedScan() {
         val state = _uiState.value
-        if (state.isBusy || state.allNodes.isEmpty()) return
+        if (state.isBusy || state.isPreflightRunning || state.allNodes.isEmpty()) return
         val epoch = runEpoch.incrementAndGet()
         activeJob = viewModelScope.launch(Dispatchers.IO) {
+            ensurePreflight()
             executeHybridPipeline(
                 preParsedNodes = state.allNodes,
                 rawInputs = null,
@@ -685,6 +775,10 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
                         tcpAlive = preParsedNodes.count { n -> n.tcpOk },
                         lowLatency = preParsedNodes.count { n -> n.status == NodeStatus.ALIVE || n.status == NodeStatus.VERIFIED },
                         verified = preservedVerified.size,
+                        browserVerified = preParsedNodes.count { it.browserCheckPassed },
+                        unstable = preParsedNodes.count { it.effectiveVerdict == NodeVerdict.UNSTABLE },
+                        choked = preParsedNodes.count { it.effectiveVerdict == NodeVerdict.CHOKED },
+                        dead = preParsedNodes.count { it.effectiveVerdict == NodeVerdict.DEAD },
                         remaining = preParsedNodes.count { n -> n.status == NodeStatus.PENDING || n.status == NodeStatus.ALIVE }
                     )
                 } else {
@@ -698,16 +792,19 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
                 resultHint = if (resumeExisting) {
                     "Resuming interrupted scan from checkpoint…"
                 } else {
-                    "Running 3-stage Hybrid Scan (TCP → Xray Ping → Real Payload)…"
+                    "Running 4-stage Hybrid Scan (TCP → Xray Ping → Payload → Browser)…"
                 }
             )
         }
 
         appendLog(if (resumeExisting) "━━━ RESUMING HYBRID SCAN ━━━" else "━━━ HYBRID SCAN START ━━━", LogLevel.SCAN)
+        registerNetworkWatch()
 
         val pipeline = ScanPipeline(
             context = getApplication(),
             config = _uiState.value.scanConfig,
+            profile = _uiState.value.effectiveProfile
+                ?: EffectiveScanProfile.fromConfig(_uiState.value.scanConfig),
             callbacks = object : ScanPipeline.Callbacks {
                 override fun onLog(message: String, level: LogLevel) {
                     appendLog(message, level)
@@ -726,13 +823,15 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
                         PipelineStage.TCP -> 0
                         PipelineStage.LATENCY -> 1
                         PipelineStage.PAYLOAD -> 2
+                        PipelineStage.BROWSER -> 3
                     }
                     val stageLabel = when (stage) {
                         PipelineStage.TCP -> "TCP"
                         PipelineStage.LATENCY -> "PING"
                         PipelineStage.PAYLOAD -> "PAYLOAD"
+                        PipelineStage.BROWSER -> "WEB"
                     }
-                    val pct = ((stageIdx * 33.33f) + ((done.toFloat() / maxOf(total, 1)) * 33.33f)) / 100f
+                    val pct = ((stageIdx * 25.0f) + ((done.toFloat() / maxOf(total, 1)) * 25.0f)) / 100f
                     _uiState.update { cur ->
                         val nextStages = cur.stages.toMutableMap()
                         nextStages[stage] = StageProgress(stage, StageState.ACTIVE, done, total)
@@ -819,6 +918,10 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
                 tcpAlive = finalNodes.count { it.tcpOk },
                 lowLatency = finalNodes.count { it.status == NodeStatus.ALIVE || it.status == NodeStatus.VERIFIED },
                 verified = verifiedList.size,
+                browserVerified = finalNodes.count { it.browserCheckPassed },
+                unstable = finalNodes.count { it.effectiveVerdict == NodeVerdict.UNSTABLE },
+                choked = finalNodes.count { it.effectiveVerdict == NodeVerdict.CHOKED },
+                dead = finalNodes.count { it.effectiveVerdict == NodeVerdict.DEAD },
                 remaining = 0
             )
 
@@ -834,7 +937,7 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
                     resultMode = ResultMode.VERIFIED,
                     savedLocalPath = savedPath,
                     resultHint = if (verifiedList.isNotEmpty()) {
-                        "${verifiedList.size} configs passed TCP + Xray Ping + Real Payload (sorted fastest-first). Copy or download now."
+                        "${verifiedList.size} configs passed TCP + Xray Ping + Real Payload + Browser check (sorted by health score). Copy or download now."
                     } else {
                         "0 configs passed the payload threshold. Switch to RAW for extracted list or relax Tuning limits."
                     },
@@ -853,6 +956,7 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
             _uiState.update {
                 it.copy(
                     isHybridRunning = false,
+                    isPreflightRunning = false,
                     phaseStatus = ScanPhaseStatus.INTERRUPTED,
                     termStatusText = "INTERRUPTED",
                     resultHint = "Scan paused. Tap RESUME SCAN to continue remaining ${it.resumableRemainingCount} nodes."
@@ -866,6 +970,7 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
             _uiState.update {
                 it.copy(
                     isHybridRunning = false,
+                    isPreflightRunning = false,
                     phaseStatus = ScanPhaseStatus.ERROR,
                     termStatusText = "SCAN ERROR",
                     resultHint = "Scan failed, partial progress preserved. Tap RESUME or RE-RUN.",
@@ -874,8 +979,62 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
             }
             persistState(immediate = true)
         } finally {
+            unregisterNetworkWatch()
             activePipeline = null
         }
+    }
+
+    private fun registerNetworkWatch() {
+        unregisterNetworkWatch()
+        val cm = getApplication<Application>()
+            .getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+        val activeCaps = cm.activeNetwork?.let { cm.getNetworkCapabilities(it) }
+        lastTransportKey = transportKey(activeCaps)
+        networkPauseRequested = false
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+                val next = transportKey(caps)
+                val previous = lastTransportKey
+                lastTransportKey = next
+                if (previous != null && previous != next &&
+                    !networkPauseRequested && _uiState.value.isHybridRunning
+                ) {
+                    networkPauseRequested = true
+                    appendLog(
+                        "Network changed ($previous → $next). Pausing scan; tap RESUME to continue on the new link.",
+                        LogLevel.ERROR
+                    )
+                    viewModelScope.launch { cancelOperation() }
+                }
+            }
+
+            override fun onLost(network: Network) {
+                if (!networkPauseRequested && _uiState.value.isHybridRunning) {
+                    networkPauseRequested = true
+                    appendLog("Default network lost. Pausing scan; tap RESUME when connected.", LogLevel.ERROR)
+                    viewModelScope.launch { cancelOperation() }
+                }
+            }
+        }
+        runCatching { cm.registerDefaultNetworkCallback(callback) }
+            .onSuccess { networkCallback = callback }
+    }
+
+    private fun unregisterNetworkWatch() {
+        val callback = networkCallback ?: return
+        networkCallback = null
+        val cm = getApplication<Application>()
+            .getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        runCatching { cm?.unregisterNetworkCallback(callback) }
+    }
+
+    private fun transportKey(caps: NetworkCapabilities?): String = when {
+        caps == null -> "NONE"
+        caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) -> "VPN"
+        caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "WIFI"
+        caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "CELLULAR"
+        caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "ETHERNET"
+        else -> "OTHER"
     }
 
     fun cancelOperation() {
@@ -891,12 +1050,14 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
     private fun resetStages(): Map<PipelineStage, StageProgress> = mapOf(
         PipelineStage.TCP to StageProgress(PipelineStage.TCP),
         PipelineStage.LATENCY to StageProgress(PipelineStage.LATENCY),
-        PipelineStage.PAYLOAD to StageProgress(PipelineStage.PAYLOAD)
+        PipelineStage.PAYLOAD to StageProgress(PipelineStage.PAYLOAD),
+        PipelineStage.BROWSER to StageProgress(PipelineStage.BROWSER)
     )
 
     override fun onCleared() {
         super.onCleared()
         persistNow()
+        unregisterNetworkWatch()
         activePipeline?.stop()
         activeJob?.cancel()
     }

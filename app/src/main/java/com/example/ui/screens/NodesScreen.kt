@@ -63,6 +63,7 @@ import androidx.compose.ui.unit.sp
 import com.example.model.NodeSortMode
 import com.example.model.NodeStatus
 import com.example.model.NodeStatusFilter
+import com.example.model.NodeVerdict
 import com.example.model.ProxyNode
 import com.example.model.formatKbps
 import com.example.model.formatMs
@@ -162,7 +163,9 @@ fun NodesScreen(
         when (uiState.nodeSortMode) {
             NodeSortMode.BEST -> filtered.sortedWith(
                 compareBy<ProxyNode> { statusRank(it) }
-                    .thenByDescending { it.qualityScore }
+                    .thenByDescending {
+                        if (it.operationalScore > 0) it.operationalScore.toDouble() else it.qualityScore
+                    }
                     .thenBy { it.latencyMs ?: it.tcpMs ?: Double.MAX_VALUE }
                     .thenByDescending { it.score }
             )
@@ -597,12 +600,12 @@ private fun NodeItemCard(
     rank: Int,
     onCopyUri: () -> Unit
 ) {
-    val (stBg, stFg) = when (node.status) {
-        NodeStatus.VERIFIED -> StatusGoodBg to StatusGood
-        NodeStatus.ALIVE -> StatusInfoBg to StatusInfo
-        NodeStatus.SLOW -> StatusWarnBg to StatusWarn
-        NodeStatus.PENDING -> SurfaceInput to TextMuted
-        else -> StatusBadBg to StatusBad
+    val verdict = node.effectiveVerdict
+    val (stBg, stFg) = when (verdict) {
+        NodeVerdict.OPERATIONAL -> StatusGoodBg to StatusGood
+        NodeVerdict.UNSTABLE -> StatusWarnBg to StatusWarn
+        NodeVerdict.PENDING -> SurfaceInput to TextMuted
+        NodeVerdict.CHOKED, NodeVerdict.DEAD -> StatusBadBg to StatusBad
     }
 
     Surface(
@@ -610,7 +613,7 @@ private fun NodeItemCard(
         color = SurfaceInput.copy(alpha = 0.9f),
         border = BorderStroke(
             1.dp,
-            if (node.status == NodeStatus.VERIFIED) StatusGood.copy(alpha = 0.4f) else GoldBorder
+            if (verdict == NodeVerdict.OPERATIONAL) StatusGood.copy(alpha = 0.4f) else GoldBorder
         ),
         modifier = Modifier
             .fillMaxWidth()
@@ -672,7 +675,7 @@ private fun NodeItemCard(
                             .padding(horizontal = 9.dp, vertical = 3.dp)
                     ) {
                         Text(
-                            text = node.status.label.uppercase(),
+                            text = verdict.label.uppercase(),
                             fontFamily = JetBrainsMonoFamily,
                             fontWeight = FontWeight.Bold,
                             fontSize = 9.sp,
@@ -708,7 +711,7 @@ private fun NodeItemCard(
             ) {
                 MetricTiny("TCP", node.tcpMs.formatMs())
                 MetricTiny("PING", node.latencyMs.formatMs())
-                MetricTiny("JITTER", node.jitterMs.formatMs())
+                MetricTiny("SCORE", if (node.operationalScore > 0) node.operationalScore.toString() else "—")
                 MetricTiny("DOWN", node.downloadKbps.formatKbps())
                 MetricTiny("UP", node.uploadKbps.formatKbps())
             }

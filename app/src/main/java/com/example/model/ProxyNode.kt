@@ -40,10 +40,64 @@ data class ProxyNode(
     val downloadBytes: Long = 0L,
     val uploadBytes: Long = 0L,
     val status: NodeStatus = NodeStatus.PENDING,
-    val note: String = ""
+    val note: String = "",
+    val verdict: NodeVerdict = NodeVerdict.PENDING,
+    val failureStage: FailureStage = FailureStage.NONE,
+    val browserCheckPassed: Boolean = false,
+    val probeSuccessCount: Int = 0,
+    val probeTotalCount: Int = 0,
+    val totalElapsedMs: Long = 0L,
+    val operationalScore: Int = 0
 ) {
     val identity: String
         get() = uuid.ifEmpty { password }
+
+    val failureReason: String
+        get() = note
+
+    /** Old persisted sessions have no verdict, so derive one from status/stage. */
+    val effectiveVerdict: NodeVerdict
+        get() = when {
+            verdict != NodeVerdict.PENDING -> verdict
+            status == NodeStatus.VERIFIED -> NodeVerdict.OPERATIONAL
+            status == NodeStatus.SLOW -> NodeVerdict.UNSTABLE
+            status == NodeStatus.DEAD -> NodeVerdict.DEAD
+            status == NodeStatus.BRAINDEAD -> when (failureStage) {
+                FailureStage.PAYLOAD_DOWNLOAD,
+                FailureStage.PAYLOAD_UPLOAD,
+                FailureStage.BROWSER_CHECK,
+                FailureStage.PROXY_PING -> NodeVerdict.CHOKED
+                else -> NodeVerdict.DEAD
+            }
+            else -> NodeVerdict.PENDING
+        }
+
+    /** 0..100 score from the spec, capped per verdict. */
+    fun computeOperationalScore(): Int {
+        if (effectiveVerdict == NodeVerdict.DEAD || effectiveVerdict == NodeVerdict.PENDING) return 0
+        var score = 100.0
+        val ping = latencyMs ?: 2000.0
+        score -= ((ping - 150.0) / 15.0).coerceIn(0.0, 30.0)
+        score -= ((jitterMs ?: 0.0) / 5.0).coerceIn(0.0, 25.0)
+        val down = downloadKbps ?: 0.0
+        if (down < 300.0) score -= ((300.0 - down) / 15.0).coerceIn(0.0, 20.0)
+        val up = uploadKbps ?: 0.0
+        if (up < 150.0) score -= ((150.0 - up) / 10.0).coerceIn(0.0, 15.0)
+        val raw = score.roundToInt().coerceIn(0, 100)
+        return when (effectiveVerdict) {
+            NodeVerdict.OPERATIONAL -> raw.coerceIn(60, 100)
+            NodeVerdict.UNSTABLE -> raw.coerceIn(35, 59)
+            NodeVerdict.CHOKED -> raw.coerceIn(5, 34)
+            NodeVerdict.DEAD -> 0
+            NodeVerdict.PENDING -> raw
+        }
+    }
+
+    fun withOperationalScore(): ProxyNode {
+        val resolvedVerdict = effectiveVerdict
+        val base = copy(verdict = resolvedVerdict)
+        return base.copy(operationalScore = base.computeOperationalScore())
+    }
 
     @kotlinx.serialization.Transient
     private var cachedSignature: String? = null
@@ -94,6 +148,7 @@ data class ProxyNode(
     val qualityScore: Double
         get() {
             if (status != NodeStatus.VERIFIED) return -1.0
+            if (operationalScore > 0) return operationalScore.toDouble()
             val down = downloadKbps ?: 0.0
             val up = uploadKbps ?: 0.0
             val ping = (latencyMs ?: 2000.0).coerceAtLeast(10.0)

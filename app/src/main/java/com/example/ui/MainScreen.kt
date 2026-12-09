@@ -242,6 +242,7 @@ fun MainScreen(viewModel: ScannerViewModel = viewModel()) {
                                     onCancelOperation = viewModel::cancelOperation,
                                     onResetSession = viewModel::resetSession,
                                     onClearTerminal = viewModel::clearTerminal,
+                                    onRefreshPreflight = viewModel::refreshPreflight,
                                     onSetResultMode = viewModel::setResultMode,
                                     onExportContent = viewModel::getExportContent,
                                     onNotify = viewModel::notifyToast,

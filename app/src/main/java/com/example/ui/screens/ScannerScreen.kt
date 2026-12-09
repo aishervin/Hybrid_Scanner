@@ -28,6 +28,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -97,11 +98,13 @@ import androidx.compose.ui.unit.sp
 import com.example.R
 import com.example.core.SubscriptionExporter
 import com.example.model.LogLevel
+import com.example.model.NetworkHealth
 import com.example.model.PipelineStage
 import com.example.model.ResultMode
 import com.example.model.StageProgress
 import com.example.model.StageState
 import com.example.model.TerminalLogEntry
+import com.example.ui.DiagnosticsReport
 import com.example.ui.ScannerUiState
 import com.example.ui.components.GlassPanel
 import com.example.ui.theme.GoldAccent
@@ -147,6 +150,7 @@ fun ScannerScreen(
     onCancelOperation: () -> Unit,
     onResetSession: () -> Unit,
     onClearTerminal: () -> Unit,
+    onRefreshPreflight: () -> Unit,
     onSetResultMode: (ResultMode) -> Unit,
     onExportContent: (SubscriptionExporter.Format) -> String,
     onNotify: (String) -> Unit,
@@ -205,6 +209,8 @@ fun ScannerScreen(
     }
 
     val scrollState = rememberScrollState()
+    var showDiagnostics by remember { mutableStateOf(false) }
+    var maskDiagnostics by remember { mutableStateOf(true) }
 
     Column(
         modifier = modifier
@@ -262,6 +268,8 @@ fun ScannerScreen(
             )
         }
 
+        PreflightSummaryCard(uiState = uiState, onRefresh = onRefreshPreflight)
+
         BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
             val isWide = maxWidth >= 840.dp
             if (isWide) {
@@ -296,6 +304,7 @@ fun ScannerScreen(
                         onSetResultMode = onSetResultMode,
                         onCopy = copyPayload,
                         onDownload = downloadPayload,
+                        onShowDiagnostics = { showDiagnostics = true },
                         modifier = Modifier.weight(1.08f)
                     )
                 }
@@ -328,7 +337,8 @@ fun ScannerScreen(
                         onClearTerminal = onClearTerminal,
                         onSetResultMode = onSetResultMode,
                         onCopy = copyPayload,
-                        onDownload = downloadPayload
+                        onDownload = downloadPayload,
+                        onShowDiagnostics = { showDiagnostics = true }
                     )
                 }
             }
@@ -372,6 +382,218 @@ fun ScannerScreen(
                         color = GoldAccent
                     )
                 }
+            }
+        }
+
+        if (showDiagnostics) {
+            DiagnosticsDialog(
+                uiState = uiState,
+                maskSecrets = maskDiagnostics,
+                onMaskChange = { maskDiagnostics = it },
+                onCopyJson = {
+                    clipboard.setText(
+                        AnnotatedString(
+                            DiagnosticsReport.buildJson(uiState, maskDiagnostics)
+                        )
+                    )
+                    onLog(
+                        "Diagnostics JSON copied (credentials masked=$maskDiagnostics).",
+                        LogLevel.OK
+                    )
+                    onNotify("Diagnostics JSON copied")
+                },
+                onShare = {
+                    val reportText = DiagnosticsReport.buildText(uiState, maskDiagnostics)
+                    val intent = Intent(Intent.ACTION_SEND).apply {
+                        type = "text/plain"
+                        putExtra(Intent.EXTRA_SUBJECT, "Hybrid Scanner diagnostics")
+                        putExtra(Intent.EXTRA_TEXT, reportText)
+                    }
+                    runCatching {
+                        context.startActivity(Intent.createChooser(intent, "Share diagnostics"))
+                    }.onFailure { onNotify("Share failed: ${it.message}") }
+                },
+                onDismiss = { showDiagnostics = false }
+            )
+        }
+    }
+}
+
+@Composable
+private fun DiagnosticsDialog(
+    uiState: ScannerUiState,
+    maskSecrets: Boolean,
+    onMaskChange: (Boolean) -> Unit,
+    onCopyJson: () -> Unit,
+    onShare: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Text(
+                text = "DIAGNOSTICS / BUG REPORT",
+                fontFamily = InterFontFamily,
+                fontWeight = FontWeight.Bold,
+                fontSize = 15.sp,
+                color = TextPrimary
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = "Mask credentials & public IP",
+                        fontFamily = JetBrainsMonoFamily,
+                        fontSize = 10.sp,
+                        color = TextMuted
+                    )
+                    Switch(
+                        checked = maskSecrets,
+                        onCheckedChange = onMaskChange,
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = ObsidianBg,
+                            checkedTrackColor = GoldAccent,
+                            uncheckedThumbColor = TextMuted,
+                            uncheckedTrackColor = SurfaceInput
+                        )
+                    )
+                }
+                val text = remember(uiState, maskSecrets) {
+                    DiagnosticsReport.buildText(uiState, maskSecrets)
+                }
+                Text(
+                    text = text,
+                    fontFamily = JetBrainsMonoFamily,
+                    fontSize = 9.sp,
+                    lineHeight = 13.sp,
+                    color = TextMuted,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 360.dp)
+                        .verticalScroll(rememberScrollState())
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onCopyJson) {
+                Text("COPY JSON", fontFamily = JetBrainsMonoFamily, fontSize = 10.sp)
+            }
+        },
+        dismissButton = {
+            Row {
+                TextButton(onClick = onShare) {
+                    Text("SHARE", fontFamily = JetBrainsMonoFamily, fontSize = 10.sp)
+                }
+                TextButton(onClick = onDismiss) {
+                    Text("CLOSE", fontFamily = JetBrainsMonoFamily, fontSize = 10.sp)
+                }
+            }
+        }
+    )
+}
+
+@Composable
+private fun PreflightSummaryCard(
+    uiState: ScannerUiState,
+    onRefresh: () -> Unit
+) {
+    val report = uiState.preflight
+    val profile = uiState.effectiveProfile
+    val health = report?.health ?: NetworkHealth.UNKNOWN
+    val healthColor = when (health) {
+        NetworkHealth.CLEAN -> StatusGood
+        NetworkHealth.RESTRICTED -> StatusBad
+        NetworkHealth.HIGH_LATENCY -> StatusWarn
+        NetworkHealth.VPN_ACTIVE -> StatusInfo
+        NetworkHealth.UNKNOWN -> TextMuted
+    }
+    val healthBg = when (health) {
+        NetworkHealth.CLEAN -> StatusGoodBg
+        NetworkHealth.RESTRICTED -> StatusBadBg
+        NetworkHealth.HIGH_LATENCY -> GoldTint
+        NetworkHealth.VPN_ACTIVE -> StatusInfoBg
+        NetworkHealth.UNKNOWN -> SurfaceInput
+    }
+
+    GlassPanel(
+        title = "Network Pre-Flight",
+        headerAction = {
+            TextButton(
+                onClick = onRefresh,
+                enabled = !uiState.isBusy && !uiState.isPreflightRunning
+            ) {
+                Text(
+                    text = if (uiState.isPreflightRunning) "PROBING…" else "REFRESH",
+                    fontFamily = JetBrainsMonoFamily,
+                    fontSize = 10.sp,
+                    color = if (uiState.isPreflightRunning) TextDim else GoldAccent
+                )
+            }
+        }
+    ) {
+        if (report == null) {
+            Text(
+                text = "No network snapshot yet. Pre-flight runs automatically before START / HYBRID.",
+                fontFamily = JetBrainsMonoFamily,
+                fontSize = 11.sp,
+                color = TextMuted
+            )
+        } else {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    Text(
+                        text = "${report.linkLabel} · ${report.operatorLabel}",
+                        fontFamily = InterFontFamily,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 12.sp,
+                        color = TextPrimary
+                    )
+                    Text(
+                        text = "${report.stackLabel} · ${report.edgeLabel.ifBlank { "edge unknown" }}",
+                        fontFamily = JetBrainsMonoFamily,
+                        fontSize = 10.sp,
+                        color = TextMuted
+                    )
+                }
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = healthBg,
+                    border = BorderStroke(1.dp, healthColor.copy(alpha = 0.45f))
+                ) {
+                    Text(
+                        text = health.label,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                        fontFamily = JetBrainsMonoFamily,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 9.sp,
+                        color = healthColor
+                    )
+                }
+            }
+            if (profile != null) {
+                Text(
+                    text = "POLICY ${profile.mode} · ${profile.summary}",
+                    fontFamily = JetBrainsMonoFamily,
+                    fontSize = 10.sp,
+                    color = GoldAccent.copy(alpha = 0.9f)
+                )
+            }
+            if (report.notes.isNotBlank()) {
+                Text(
+                    text = report.notes,
+                    fontFamily = JetBrainsMonoFamily,
+                    fontSize = 10.sp,
+                    color = TextDim
+                )
             }
         }
     }
@@ -830,6 +1052,7 @@ private fun MonitorAndResultsPanel(
     onSetResultMode: (ResultMode) -> Unit,
     onCopy: () -> Unit,
     onDownload: () -> Unit,
+    onShowDiagnostics: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val listState = rememberLazyListState()
@@ -953,8 +1176,13 @@ private fun MonitorAndResultsPanel(
                     modifier = Modifier.weight(1f)
                 )
                 StageChip(
-                    label = "3. PAYLOAD",
+                    label = "3. LOAD",
                     progress = uiState.stages[PipelineStage.PAYLOAD] ?: StageProgress(PipelineStage.PAYLOAD),
+                    modifier = Modifier.weight(1f)
+                )
+                StageChip(
+                    label = "4. WEB",
+                    progress = uiState.stages[PipelineStage.BROWSER] ?: StageProgress(PipelineStage.BROWSER),
                     modifier = Modifier.weight(1f)
                 )
             }
@@ -1276,6 +1504,29 @@ private fun MonitorAndResultsPanel(
                         fontFamily = InterFontFamily,
                         fontWeight = FontWeight.Bold,
                         fontSize = 12.sp,
+                        letterSpacing = 0.8.sp
+                    )
+                }
+
+                OutlinedButton(
+                    onClick = onShowDiagnostics,
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, GoldBorder),
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        containerColor = Color(0xFF0A0B0F),
+                        contentColor = GoldAccent
+                    ),
+                    contentPadding = PaddingValues(vertical = 12.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .minimumInteractiveComponentSize()
+                        .testTag("diagnostics_button")
+                ) {
+                    Text(
+                        text = "DIAGNOSTICS / BUG REPORT",
+                        fontFamily = JetBrainsMonoFamily,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 10.sp,
                         letterSpacing = 0.8.sp
                     )
                 }

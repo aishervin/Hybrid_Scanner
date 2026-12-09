@@ -1,8 +1,11 @@
 package com.example.core
 
 import android.content.Context
+import com.example.model.EffectiveScanProfile
+import com.example.model.FailureStage
 import com.example.model.LogLevel
 import com.example.model.NodeStatus
+import com.example.model.NodeVerdict
 import com.example.model.PipelineStage
 import com.example.model.ProxyNode
 import com.example.model.ScanConfig
@@ -14,8 +17,11 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.ConnectionPool
 import okhttp3.Dispatcher
 import okhttp3.MediaType.Companion.toMediaType
@@ -23,17 +29,23 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
+import java.io.IOException
 import java.net.InetSocketAddress
 import java.net.Proxy
 import java.net.Socket
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
+import kotlin.random.Random
 
 class ScanPipeline(
     private val context: Context,
     private val config: ScanConfig,
-    private val callbacks: Callbacks
+    private val callbacks: Callbacks,
+    private val profile: EffectiveScanProfile = EffectiveScanProfile.fromConfig(config)
 ) {
     interface Callbacks {
         fun onLog(message: String, level: LogLevel)
@@ -55,9 +67,9 @@ class ScanPipeline(
     private val baseHttpClient = OkHttpClient.Builder()
         .dispatcher(sharedDispatcher)
         .connectionPool(sharedPool)
-        .connectTimeout((config.httpTimeoutSec * 1000).toLong().coerceIn(1500L, 20000L), TimeUnit.MILLISECONDS)
-        .readTimeout((config.httpTimeoutSec * 1000).toLong().coerceIn(1500L, 20000L), TimeUnit.MILLISECONDS)
-        .writeTimeout((config.httpTimeoutSec * 1000).toLong().coerceIn(1500L, 20000L), TimeUnit.MILLISECONDS)
+        .connectTimeout(profile.proxyTimeoutMs.toLong(), TimeUnit.MILLISECONDS)
+        .readTimeout(profile.proxyTimeoutMs.toLong(), TimeUnit.MILLISECONDS)
+        .writeTimeout(profile.proxyTimeoutMs.toLong(), TimeUnit.MILLISECONDS)
         .followRedirects(true)
         .build()
 
@@ -103,7 +115,14 @@ class ScanPipeline(
                     uploadKbps = null,
                     downloadBytes = 0L,
                     uploadBytes = 0L,
-                    note = ""
+                    note = "",
+                    verdict = NodeVerdict.PENDING,
+                    failureStage = FailureStage.NONE,
+                    browserCheckPassed = false,
+                    probeSuccessCount = 0,
+                    probeTotalCount = 0,
+                    totalElapsedMs = 0L,
+                    operationalScore = 0
                 )
             }
         }
@@ -143,13 +162,13 @@ class ScanPipeline(
         if (needTcpList.isNotEmpty()) {
             callbacks.onStageStart(PipelineStage.TCP, totalTcpUniverse)
             callbacks.onLog(
-                "Stage 1/3: TCP handshake on ${needTcpList.size} nodes (concurrency ${config.maxConcurrency})",
+                "Stage 1/4: TCP handshake on ${needTcpList.size} nodes (concurrency ${profile.tcpConcurrency})",
                 LogLevel.SCAN
             )
 
-            val tcpSem = Semaphore(config.maxConcurrency.coerceIn(1, 256))
+            val tcpSem = Semaphore(profile.tcpConcurrency.coerceIn(1, 256))
             val tcpDone = AtomicInteger(alreadyTestedCount)
-            val tcpTimeoutMs = (config.tcpTimeoutSec * 1000).toInt().coerceIn(400, 20000)
+            val tcpTimeoutMs = profile.tcpTimeoutMs.coerceIn(400, 20000)
 
             needTcpList.map { node ->
                 async(Dispatchers.IO) {
@@ -188,6 +207,7 @@ class ScanPipeline(
             val verAll = nodeMap.values.count { it.status == NodeStatus.VERIFIED }
             callbacks.onStageDone(PipelineStage.LATENCY, lowLatAll, maxOf(tcpAliveCountAll, lowLatAll))
             callbacks.onStageDone(PipelineStage.PAYLOAD, verAll, maxOf(lowLatAll, verAll))
+            callbacks.onStageDone(PipelineStage.BROWSER, 0, 0)
             return@coroutineScope nodeMap.values.toList()
         }
 
@@ -212,6 +232,8 @@ class ScanPipeline(
                     unsupportedCount++
                     nodeMap[n.signature] = n.copy(
                         status = NodeStatus.UNVERIFIED,
+                        verdict = NodeVerdict.DEAD,
+                        failureStage = FailureStage.CONFIG_PARSE,
                         note = "${n.protocol} unsupported by Xray-core"
                     )
                     continue
@@ -221,6 +243,8 @@ class ScanPipeline(
                     invalidCount++
                     nodeMap[n.signature] = n.copy(
                         status = NodeStatus.BRAINDEAD,
+                        verdict = NodeVerdict.DEAD,
+                        failureStage = FailureStage.CONFIG_PARSE,
                         note = "skipped pre-check: $invalidReason"
                     )
                     continue
@@ -240,6 +264,7 @@ class ScanPipeline(
             val verAll = nodeMap.values.count { it.status == NodeStatus.VERIFIED }
             callbacks.onStageDone(PipelineStage.LATENCY, lowLatAll, maxOf(tcpAliveCountAll, lowLatAll))
             callbacks.onStageDone(PipelineStage.PAYLOAD, verAll, maxOf(lowLatAll, verAll))
+            callbacks.onStageDone(PipelineStage.BROWSER, 0, 0)
             return@coroutineScope nodeMap.values.toList()
         }
 
@@ -261,7 +286,7 @@ class ScanPipeline(
         }
 
         callbacks.onLog(
-            "Stage 2+3/3: pipelined Xray Ping + Payload test on ${supportedCandidates.size} nodes (batches of 64)",
+            "Stage 2+3/4: pipelined Xray Ping + Payload test on ${supportedCandidates.size} nodes (batches of ${profile.xrayBatchSize})",
             LogLevel.SCAN
         )
 
@@ -269,12 +294,15 @@ class ScanPipeline(
         val fastCount = AtomicInteger(0)
         val payloadQueued = AtomicInteger(preAliveCount)
         val payloadDone = AtomicInteger(0)
-        val verifiedCount = AtomicInteger(0)
+        val browserDone = AtomicInteger(0)
+        val browserPassed = AtomicInteger(0)
+        val browserStarted = AtomicBoolean(false)
 
-        val batchSize = 64
+        val batchSize = profile.xrayBatchSize.coerceIn(8, 64)
         val batches = supportedCandidates.chunked(batchSize)
-        val latSem = Semaphore(minOf(config.maxConcurrency, 64).coerceAtLeast(4))
-        val loadSem = Semaphore(minOf(config.maxConcurrency, 32).coerceAtLeast(4))
+        val latSem = Semaphore(profile.latencyConcurrency.coerceAtLeast(2))
+        val loadSem = Semaphore(profile.payloadConcurrency.coerceAtLeast(2))
+        val browserSem = Semaphore(profile.payloadConcurrency.coerceAtLeast(2).coerceAtMost(12))
 
         for ((batchIndex, batch) in batches.withIndex()) {
             currentCoroutineContext().ensureActive()
@@ -286,12 +314,16 @@ class ScanPipeline(
                 batch.map { node ->
                     async(Dispatchers.IO) {
                         currentCoroutineContext().ensureActive()
+                        val nodeStartedAt = System.currentTimeMillis()
                         val port = proxyPorts[node.signature]
                         if (port == null) {
                             val rejected = node.copy(
                                 status = NodeStatus.BRAINDEAD,
+                                verdict = NodeVerdict.DEAD,
+                                failureStage = FailureStage.XRAY_CORE_INIT,
+                                totalElapsedMs = System.currentTimeMillis() - nodeStartedAt,
                                 note = "invalid config — rejected by Xray"
-                            )
+                            ).withOperationalScore()
                             synchronized(nodeMap) { nodeMap[rejected.signature] = rejected }
                             if (node.status == NodeStatus.PENDING && needLatencyCount > 0) {
                                 val doneLat = latencyDone.incrementAndGet()
@@ -310,7 +342,8 @@ class ScanPipeline(
                             val latNode = latSem.withPermit {
                                 currentCoroutineContext().ensureActive()
                                 measureLatency(node, port)
-                            }
+                            }.copy(totalElapsedMs = System.currentTimeMillis() - nodeStartedAt)
+                                .withOperationalScore()
                             logLatency(latNode)
                             synchronized(nodeMap) { nodeMap[latNode.signature] = latNode }
                             val doneLat = latencyDone.incrementAndGet()
@@ -341,16 +374,54 @@ class ScanPipeline(
                         val loadNode = loadSem.withPermit {
                             currentCoroutineContext().ensureActive()
                             measureThroughput(readyForPayload, port)
-                        }
+                        }.copy(totalElapsedMs = System.currentTimeMillis() - nodeStartedAt)
+                            .withOperationalScore()
                         logPayload(loadNode)
-                        synchronized(nodeMap) { nodeMap[loadNode.signature] = loadNode }
-                        if (loadNode.status == NodeStatus.VERIFIED) {
-                            verifiedCount.incrementAndGet()
+                        val doneLoad = payloadDone.incrementAndGet()
+                        callbacks.onStageProgress(
+                            PipelineStage.PAYLOAD,
+                            doneLoad,
+                            maxOf(payloadQueued.get(), doneLoad)
+                        )
+
+                        // Stage 4: Browser readiness. This runs while the batch
+                        // Xray process is still alive, after payload verification.
+                        val finalNode = if (config.browserCheckEnabled &&
+                            loadNode.status == NodeStatus.VERIFIED
+                        ) {
+                            if (browserStarted.compareAndSet(false, true)) {
+                                callbacks.onStageStart(
+                                    PipelineStage.BROWSER,
+                                    supportedCandidates.size.coerceAtLeast(1)
+                                )
+                            }
+                            callbacks.onStageProgress(
+                                PipelineStage.BROWSER,
+                                browserDone.get(),
+                                supportedCandidates.size.coerceAtLeast(1)
+                            )
+                            val checked = browserSem.withPermit {
+                                currentCoroutineContext().ensureActive()
+                                measureBrowserReadiness(loadNode, port)
+                            }.copy(totalElapsedMs = System.currentTimeMillis() - nodeStartedAt)
+                                .withOperationalScore()
+                            val doneBrowser = browserDone.incrementAndGet()
+                            if (checked.browserCheckPassed) browserPassed.incrementAndGet()
+                            logBrowser(checked)
+                            callbacks.onStageProgress(
+                                PipelineStage.BROWSER,
+                                doneBrowser,
+                                supportedCandidates.size.coerceAtLeast(doneBrowser)
+                            )
+                            checked
+                        } else {
+                            loadNode
+                        }
+
+                        synchronized(nodeMap) { nodeMap[finalNode.signature] = finalNode }
+                        if (finalNode.status == NodeStatus.VERIFIED) {
                             batchVerified.incrementAndGet()
                         }
-                        val doneLoad = payloadDone.incrementAndGet()
-                        val totalPayload = maxOf(payloadQueued.get(), doneLoad)
-                        callbacks.onStageProgress(PipelineStage.PAYLOAD, doneLoad, totalPayload)
                         maybeEmitLiveUpdate(nodeMap, baseStats, force = false)
                     }
                 }.awaitAll()
@@ -388,24 +459,111 @@ class ScanPipeline(
             "Stage 3 complete: $totalVerifiedAll total nodes operationally verified",
             if (totalVerifiedAll > 0) LogLevel.OK else LogLevel.ERROR
         )
+        val browserTotal = if (config.browserCheckEnabled) browserDone.get() else 0
+        callbacks.onStageDone(PipelineStage.BROWSER, browserPassed.get(), browserTotal)
+        if (config.browserCheckEnabled) {
+            callbacks.onLog(
+                "Stage 4 complete: ${browserPassed.get()}/$browserTotal browser checks passed",
+                if (browserPassed.get() > 0) LogLevel.OK else LogLevel.INFO
+            )
+        }
         finalList
+    }
+
+    private suspend fun measureBrowserReadiness(node: ProxyNode, port: Int): ProxyNode {
+        val client = proxiedClient(
+            port = port,
+            timeoutMs = profile.proxyTimeoutMs.toLong().coerceIn(3000L, 5000L),
+            readTimeoutMs = 3500L
+        )
+        val targets = listOf(
+            "https://example.com/" to "<title>Example Domain</title>",
+            "https://www.cloudflare.com/cdn-cgi/trace" to "h=",
+            "https://www.wikipedia.org/" to "Wikipedia"
+        )
+        val browserUa = "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 " +
+            "(KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"
+
+        for ((url, marker) in targets) {
+            try {
+                val request = Request.Builder()
+                    .url(url)
+                    .header("User-Agent", browserUa)
+                    .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+                    .header("Accept-Language", "en-US,en;q=0.9")
+                    .header("Cache-Control", "no-cache")
+                    .get()
+                    .build()
+                client.executeCancellable(request).use { response ->
+                    if (response.code !in 200..299) return@use
+                    val text = readTextLimited(response, 65536L)
+                    if (text.contains(marker, ignoreCase = true)) {
+                        val unstable = (node.jitterMs ?: 0.0) > config.jitterLimitMs ||
+                            (node.probeTotalCount > 0 && node.probeSuccessCount < node.probeTotalCount)
+                        return node.copy(
+                            status = NodeStatus.VERIFIED,
+                            verdict = if (unstable) NodeVerdict.UNSTABLE else NodeVerdict.OPERATIONAL,
+                            browserCheckPassed = true,
+                            failureStage = FailureStage.NONE,
+                            note = if (unstable) "browser ok · unstable ping" else ""
+                        ).withOperationalScore()
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                // Try the next browser target.
+            }
+        }
+
+        return node.copy(
+            status = NodeStatus.BRAINDEAD,
+            verdict = NodeVerdict.CHOKED,
+            browserCheckPassed = false,
+            failureStage = FailureStage.BROWSER_CHECK,
+            note = "browser check failed (DPI block / spoofed page)"
+        ).withOperationalScore()
+    }
+
+    private fun logBrowser(node: ProxyNode) {
+        val name = node.displayAddress
+        if (node.browserCheckPassed) {
+            callbacks.onLog("WEB  ✓ $name — browser content verified", LogLevel.OK)
+        } else {
+            callbacks.onLog("WEB  ✗ $name — ${node.note.ifBlank { "browser check failed" }}", LogLevel.ERROR)
+        }
     }
 
     private fun computeStats(nodes: Collection<ProxyNode>, base: ScanStats): ScanStats {
         var tcpOk = 0
         var lowLat = 0
         var verified = 0
+        var browserVerified = 0
+        var unstable = 0
+        var choked = 0
+        var dead = 0
         var remaining = 0
         for (n in nodes) {
             if (n.tcpOk) tcpOk++
             if (n.status == NodeStatus.ALIVE || n.status == NodeStatus.VERIFIED) lowLat++
             if (n.status == NodeStatus.VERIFIED) verified++
+            if (n.browserCheckPassed) browserVerified++
+            when (n.effectiveVerdict) {
+                NodeVerdict.UNSTABLE -> unstable++
+                NodeVerdict.CHOKED -> choked++
+                NodeVerdict.DEAD -> dead++
+                else -> Unit
+            }
             if (n.status == NodeStatus.PENDING || n.status == NodeStatus.ALIVE) remaining++
         }
         return base.copy(
             tcpAlive = tcpOk,
             lowLatency = lowLat,
             verified = verified,
+            browserVerified = browserVerified,
+            unstable = unstable,
+            choked = choked,
+            dead = dead,
             remaining = remaining
         )
     }
@@ -441,6 +599,8 @@ class ScanPipeline(
                 synchronized(nodeMap) {
                     nodeMap[it.signature] = it.copy(
                         status = NodeStatus.BRAINDEAD,
+                        verdict = NodeVerdict.DEAD,
+                        failureStage = FailureStage.XRAY_CORE_INIT,
                         note = "invalid config — rejected by Xray"
                     )
                 }
@@ -470,6 +630,8 @@ class ScanPipeline(
                     synchronized(nodeMap) {
                         nodeMap[node.signature] = node.copy(
                             status = NodeStatus.BRAINDEAD,
+                            verdict = NodeVerdict.DEAD,
+                            failureStage = FailureStage.XRAY_CORE_INIT,
                             note = "invalid config — rejected by Xray"
                         )
                     }
@@ -555,29 +717,58 @@ class ScanPipeline(
             node.copy(
                 tcpOk = true,
                 tcpMs = ms,
-                status = NodeStatus.PENDING
-            )
+                status = NodeStatus.PENDING,
+                verdict = NodeVerdict.PENDING,
+                failureStage = FailureStage.NONE,
+                note = ""
+            ).withOperationalScore()
         } catch (e: CancellationException) {
             throw e
         } catch (e: Throwable) {
             node.copy(
                 tcpOk = false,
                 status = NodeStatus.DEAD,
+                verdict = NodeVerdict.DEAD,
+                failureStage = FailureStage.TCP_HANDSHAKE,
                 note = e.javaClass.simpleName
-            )
+            ).withOperationalScore()
         }
     }
 
-    private fun proxiedClient(port: Int, timeoutMs: Long): OkHttpClient {
+    private fun proxiedClient(
+        port: Int,
+        timeoutMs: Long,
+        readTimeoutMs: Long = timeoutMs
+    ): OkHttpClient {
         val clamped = timeoutMs.coerceIn(1500L, 25000L)
+        val readClamped = readTimeoutMs.coerceIn(800L, clamped)
         return baseHttpClient.newBuilder()
             .proxy(Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", port)))
             .connectTimeout(clamped, TimeUnit.MILLISECONDS)
-            .readTimeout(clamped, TimeUnit.MILLISECONDS)
+            .readTimeout(readClamped, TimeUnit.MILLISECONDS)
             .writeTimeout(clamped, TimeUnit.MILLISECONDS)
             .callTimeout(clamped, TimeUnit.MILLISECONDS)
             .build()
     }
+
+    private suspend fun OkHttpClient.executeCancellable(request: Request): Response =
+        suspendCancellableCoroutine { continuation ->
+            val call = newCall(request)
+            continuation.invokeOnCancellation { call.cancel() }
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    if (continuation.isActive) continuation.resumeWithException(e)
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    if (continuation.isActive) {
+                        continuation.resume(response)
+                    } else {
+                        response.close()
+                    }
+                }
+            })
+        }
 
     private fun readLimited(resp: Response, maxBytes: Long): Long {
         val stream = resp.body?.byteStream() ?: return 0L
@@ -594,22 +785,51 @@ class ScanPipeline(
         return total
     }
 
-    private fun measureLatency(node: ProxyNode, port: Int): ProxyNode {
-        val configuredMs = (config.httpTimeoutSec * 1000).toLong()
+    private fun readTextLimited(resp: Response, maxBytes: Long): String {
+        val stream = resp.body?.byteStream() ?: return ""
+        val buf = ByteArray(8192)
+        val out = java.io.ByteArrayOutputStream()
+        var total = 0L
+        stream.use { input ->
+            while (total < maxBytes) {
+                val want = minOf(buf.size.toLong(), maxBytes - total).toInt()
+                val read = input.read(buf, 0, want)
+                if (read <= 0) break
+                out.write(buf, 0, read)
+                total += read
+            }
+        }
+        return out.toString(Charsets.UTF_8.name())
+    }
+
+    private suspend fun measureLatency(node: ProxyNode, port: Int): ProxyNode {
+        val configuredMs = profile.proxyTimeoutMs.toLong()
         val pingTimeoutMs = minOf(
             configuredMs,
             maxOf(config.latencyLimitMs.toLong() + 500L, 2500L),
             3800L
         )
         val client = proxiedClient(port, pingTimeoutMs)
-        val primaryUrl = config.testUrls.firstOrNull() ?: "http://www.cloudflare.com/robots.txt"
-        val fallbackUrl = config.testUrls.getOrNull(1)
+        val urls = (config.testUrls + listOf(
+            "https://cp.cloudflare.com/generate_204",
+            "https://www.gstatic.com/generate_204"
+        )).distinct().ifEmpty {
+            listOf("https://cp.cloudflare.com/generate_204")
+        }
+        val primaryUrl = urls.first()
         val samples = mutableListOf<Double>()
+        var attempts = 0
         var endpointServerError = false
+        var nextFallback = 1
 
-        val sampleCount = config.latencySamples.coerceIn(1, 5)
+        val sampleCount = profile.latencySamples.coerceIn(1, 5)
         for (s in 0 until sampleCount) {
-            val urlToUse = if (endpointServerError && fallbackUrl != null) fallbackUrl else primaryUrl
+            val urlToUse = if (endpointServerError) {
+                urls[nextFallback.coerceAtMost(urls.lastIndex)].also { nextFallback++ }
+            } else {
+                primaryUrl
+            }
+            attempts++
             try {
                 val req = Request.Builder()
                     .url(urlToUse)
@@ -618,52 +838,69 @@ class ScanPipeline(
                     .get()
                     .build()
                 val started = System.nanoTime()
-                client.newCall(req).execute().use { resp ->
-                    val bytes = readLimited(resp, 4096L)
+                client.executeCancellable(req).use { resp ->
+                    // 204 has an empty body by design; 2xx is the success signal.
+                    readLimited(resp, 4096L)
                     val ms = (System.nanoTime() - started) / 1_000_000.0
-                    if (resp.code in 200..499 && bytes > 0) {
+                    if (resp.code in 200..299) {
                         samples.add(ms)
-                    } else if (resp.code >= 500 && fallbackUrl != null && !endpointServerError) {
+                    } else {
                         endpointServerError = true
                     }
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Throwable) {
-                if (s == 0) break
+                endpointServerError = true
             }
         }
 
         if (samples.isEmpty()) {
             return node.copy(
                 status = NodeStatus.BRAINDEAD,
-                note = "no real HTTP payload (timeout / DPI block)"
-            )
+                verdict = NodeVerdict.CHOKED,
+                failureStage = FailureStage.PROXY_PING,
+                probeSuccessCount = 0,
+                probeTotalCount = attempts,
+                note = "no real HTTP response (timeout / DPI block)"
+            ).withOperationalScore()
         }
 
         val minMs = samples.min()
-        val jitter = if (samples.size > 1) samples.max() - minMs else 0.0
+        val maxMs = samples.max()
+        val jitter = if (samples.size > 1) maxMs - minMs else 0.0
         val mean = samples.average()
-
-        return if (mean <= config.latencyLimitMs && jitter <= config.jitterLimitMs) {
+        val passed = mean <= config.latencyLimitMs && jitter <= config.jitterLimitMs
+        return if (passed) {
             node.copy(
-                latencyMs = minMs,
+                latencyMs = mean,
                 jitterMs = jitter,
-                status = NodeStatus.ALIVE
-            )
+                status = NodeStatus.ALIVE,
+                verdict = NodeVerdict.PENDING,
+                failureStage = FailureStage.NONE,
+                probeSuccessCount = samples.size,
+                probeTotalCount = attempts,
+                note = ""
+            ).withOperationalScore()
         } else {
             node.copy(
-                latencyMs = minMs,
+                latencyMs = mean,
                 jitterMs = jitter,
                 status = NodeStatus.SLOW,
+                verdict = NodeVerdict.UNSTABLE,
+                failureStage = FailureStage.PROXY_PING,
+                probeSuccessCount = samples.size,
+                probeTotalCount = attempts,
                 note = "ping ${mean.toInt()}ms / jitter ${jitter.toInt()}ms > limit"
-            )
+            ).withOperationalScore()
         }
     }
 
-    private fun measureThroughput(node: ProxyNode, port: Int): ProxyNode {
-        val throughputTimeoutMs = ((config.httpTimeoutSec + 2.0) * 1000).toLong().coerceIn(3000L, 20000L)
-        val client = proxiedClient(port, throughputTimeoutMs)
+    private suspend fun measureThroughput(node: ProxyNode, port: Int): ProxyNode {
+        val throughputTimeoutMs = profile.payloadTimeoutMs.toLong().coerceIn(3000L, 20000L)
+        // A read that makes no progress for this long is treated as a DPI
+        // blackhole/stall instead of waiting for the full call timeout.
+        val client = proxiedClient(port, throughputTimeoutMs, config.payloadStallTimeoutMs.toLong())
         var downBytes = 0L
         var downKbps: Double? = null
         var upBytes = 0L
@@ -671,8 +908,8 @@ class ScanPipeline(
         val notes = mutableListOf<String>()
 
         val sep = if ('?' in config.downloadUrl) '&' else '?'
-        val downUrl = "${config.downloadUrl}${sep}bytes=${config.downloadBytes}"
-        val maxRead = maxOf(4096L, config.downloadBytes * 2L, config.minDownloadBytes * 2L)
+        val downUrl = "${config.downloadUrl}${sep}bytes=${profile.downloadBytes}"
+        val maxRead = maxOf(4096L, profile.downloadBytes.toLong(), profile.minDownloadBytes.toLong())
 
         try {
             val req = Request.Builder()
@@ -682,7 +919,11 @@ class ScanPipeline(
                 .get()
                 .build()
             val started = System.nanoTime()
-            client.newCall(req).execute().use { resp ->
+            client.executeCancellable(req).use { resp ->
+                if (resp.code !in 200..299) {
+                    notes.add("dl:HTTP${resp.code}")
+                    return@use
+                }
                 downBytes = readLimited(resp, maxRead)
                 val ms = (System.nanoTime() - started) / 1_000_000.0
                 if (ms > 0) {
@@ -696,23 +937,31 @@ class ScanPipeline(
         }
 
         val downRate = downKbps ?: 0.0
-        if (downBytes < config.minDownloadBytes || downRate < config.minThroughputKbps) {
-            notes.add("dl=${downBytes}/${config.minDownloadBytes}B (${"%.1f".format(downRate)}KB/s)")
+        val requiredDown = maxOf(
+            profile.minDownloadBytes.toLong(),
+            (profile.downloadBytes * 0.85).toLong()
+        )
+        if (downBytes < requiredDown || downRate < config.minThroughputKbps) {
+            notes.add("dl=${downBytes}/${requiredDown}B (${"%.1f".format(downRate)}KB/s)")
             return node.copy(
                 downloadBytes = downBytes,
                 uploadBytes = 0L,
                 downloadKbps = downKbps,
                 uploadKbps = null,
                 status = NodeStatus.BRAINDEAD,
+                verdict = NodeVerdict.CHOKED,
+                failureStage = FailureStage.PAYLOAD_DOWNLOAD,
                 note = notes.joinToString(" ")
-            )
+            ).withOperationalScore()
         }
 
         val prefix = "subguard-throughput-probe-".toByteArray(Charsets.US_ASCII)
-        val payloadSize = maxOf(prefix.size, config.uploadBytes)
-        val payload = ByteArray(payloadSize) { idx ->
-            if (idx < prefix.size) prefix[idx] else 'x'.code.toByte()
-        }
+        val payloadSize = maxOf(prefix.size, profile.uploadBytes)
+        // Non-compressible random payload: a DPI/compression proxy cannot
+        // shrink it and hide a throttled or blackholed upload.
+        val payload = ByteArray(payloadSize)
+        Random.Default.nextBytes(payload)
+        prefix.copyInto(payload)
 
         try {
             val req = Request.Builder()
@@ -722,10 +971,10 @@ class ScanPipeline(
                 .post(payload.toRequestBody("application/octet-stream".toMediaType()))
                 .build()
             val started = System.nanoTime()
-            client.newCall(req).execute().use { resp ->
+            client.executeCancellable(req).use { resp ->
                 readLimited(resp, 4096L)
                 val ms = (System.nanoTime() - started) / 1_000_000.0
-                if (resp.code < 500) {
+                if (resp.code in 200..299) {
                     upBytes = payload.size.toLong()
                     if (ms > 0) {
                         upKbps = (upBytes / 1024.0) / (ms / 1000.0)
@@ -740,25 +989,31 @@ class ScanPipeline(
             notes.add("ul:${e.javaClass.simpleName}")
         }
 
-        val passed = upBytes >= config.minUploadBytes
+        val upRate = upKbps ?: 0.0
+        val passed = upBytes >= profile.minUploadBytes && upRate >= config.minThroughputKbps
         return if (passed) {
             node.copy(
                 downloadBytes = downBytes,
                 uploadBytes = upBytes,
                 downloadKbps = downKbps,
                 uploadKbps = upKbps,
-                status = NodeStatus.VERIFIED
-            )
+                status = NodeStatus.VERIFIED,
+                verdict = NodeVerdict.OPERATIONAL,
+                failureStage = FailureStage.NONE,
+                note = ""
+            ).withOperationalScore()
         } else {
-            notes.add("ul=${upBytes}/${config.minUploadBytes}B")
+            notes.add("ul=${upBytes}/${profile.minUploadBytes}B (${"%.1f".format(upRate)}KB/s)")
             node.copy(
                 downloadBytes = downBytes,
                 uploadBytes = upBytes,
                 downloadKbps = downKbps,
                 uploadKbps = upKbps,
                 status = NodeStatus.BRAINDEAD,
+                verdict = NodeVerdict.CHOKED,
+                failureStage = FailureStage.PAYLOAD_UPLOAD,
                 note = notes.joinToString(" ")
-            )
+            ).withOperationalScore()
         }
     }
 }

@@ -570,22 +570,19 @@ object SubscriptionParser {
                 nonUriLines.add(line)
             }
         }
-        if (fastUriNodes.isNotEmpty()) return fastUriNodes
-
         val candidates = if (nonUriLines.size > 1) nonUriLines else listOf(trimmed)
         val decodedNodes = mutableListOf<ProxyNode>()
-        var decodedAny = false
         for (line in candidates) {
             if (!looksLikeB64(line)) continue
             val decoded = runCatching { b64Decode(line) }.getOrNull() ?: continue
             if (decoded.isNotBlank() && decoded != line) {
-                decodedAny = true
                 decodedNodes.addAll(parseSubscription(decoded, source, depth + 1))
             }
         }
-        if (decodedAny) return decodedNodes
 
-        return emptyList()
+        // Mixed subscriptions sometimes contain plain URIs followed by a
+        // Base64 block. Keep both instead of returning early on the URIs.
+        return (fastUriNodes + decodedNodes).distinctBy { it.signature }
     }
 
     suspend fun fetchUrl(url: String, timeoutSec: Double = 12.0): String = withContext(Dispatchers.IO) {

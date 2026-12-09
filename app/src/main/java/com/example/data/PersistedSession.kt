@@ -1,9 +1,11 @@
 package com.example.data
 
 import com.example.core.DefaultSources
+import com.example.model.EffectiveScanProfile
 import com.example.model.NodeSortMode
 import com.example.model.NodeStatusFilter
 import com.example.model.PipelineStage
+import com.example.model.PreflightReport
 import com.example.model.ProxyNode
 import com.example.model.ScanConfig
 import com.example.model.ScanStats
@@ -25,6 +27,8 @@ data class PersistedSession(
     val autoRunHybrid: Boolean = true,
     val exportBase64: Boolean = false,
     val scanConfig: ScanConfig = ScanConfig(),
+    val preflight: PreflightReport? = null,
+    val effectiveProfile: EffectiveScanProfile? = null,
     val extractedUris: List<String> = emptyList(),
     val verifiedUris: List<String> = emptyList(),
     val allNodes: List<ProxyNode> = emptyList(),
