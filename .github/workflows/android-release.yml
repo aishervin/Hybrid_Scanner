@@ -56,7 +56,6 @@ jobs:
           GH_TOKEN: ${{ secrets.GH_PAT }}
           EXISTING_KEYSTORE_B64: ${{ secrets.KEYSTORE_BASE64 }}
           EXISTING_STORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
-          EXISTING_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
           EXISTING_KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           BOOTSTRAP_SIGNING: ${{ github.event.inputs.bootstrap_signing }}
         run: |
@@ -66,7 +65,10 @@ jobs:
           if [ -n "${EXISTING_KEYSTORE_B64:-}" ]; then
             echo "${EXISTING_KEYSTORE_B64}" | base64 --decode > "$KS"
             STORE_PASS="${EXISTING_STORE_PASSWORD:-}"
-            KEY_PASS="${EXISTING_KEY_PASSWORD:-$STORE_PASS}"
+            # Previous successful releases used the store password for the
+            # private key. An old KEY_PASSWORD secret may differ; using it
+            # here would open the store but fail when signing the APK.
+            KEY_PASS="$STORE_PASS"
             ALIAS="${EXISTING_KEY_ALIAS:-}"
             [ -n "$STORE_PASS" ] || { echo "::error::KEYSTORE_PASSWORD secret is missing."; exit 1; }
             [ -n "$ALIAS" ] || { echo "::error::KEY_ALIAS secret is missing."; exit 1; }
@@ -105,8 +107,10 @@ jobs:
           chmod 600 "$KS"
           echo "::add-mask::$STORE_PASS"
           echo "::add-mask::$KEY_PASS"
-          if ! keytool -list -keystore "$KS" -storepass "$STORE_PASS" -alias "$ALIAS" >/dev/null 2>&1; then
-            echo "::error::The signing keystore cannot be opened with the stored password/alias."
+          if ! keytool -certreq -keystore "$KS" -storepass "$STORE_PASS" \
+            -keypass "$KEY_PASS" -alias "$ALIAS" \
+            -file "${RUNNER_TEMP}/signing-check.csr" >/dev/null 2>&1; then
+            echo "::error::The existing private signing key cannot be opened with the stored password/alias."
             exit 1
           fi
 
